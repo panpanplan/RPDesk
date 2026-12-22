@@ -1,0 +1,13 @@
+[package]
+name = "rd-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rd-protocol = { workspace = true }
+image = { workspace = true }
+xcap = { workspace = true }
+enigo = { workspace = true }
+openh264 = { workspace = true }
+thiserror = { workspace = true }
+serde_json = { workspace = true }

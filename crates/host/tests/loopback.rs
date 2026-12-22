@@ -1,0 +1,155 @@
+use std::net::UdpSocket;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use image::{Rgba, RgbaImage};
+use openh264::decoder::Decoder;
+use openh264::formats::YUVSource;
+use openh264::nal_units;
+use rd_core::capture::{Capture, CaptureError};
+use rd_core::encode::OpenH264Encoder;
+use rd_core::input::RecordingInjector;
+use rd_host::HostSession;
+use rd_protocol::{InputEvent, MouseButton};
+use str0m::change::SdpAnswer;
+use str0m::media::{Direction, MediaKind};
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event, Input, Output, Rtc};
+
+/// 合成捕获源：640x360 渐变 + 移动白条，保证帧间有差异。
+struct MockCapture {
+    n: u32,
+}
+
+impl Capture for MockCapture {
+    fn size(&self) -> Result<(u32, u32), CaptureError> {
+        Ok((640, 360))
+    }
+    fn capture(&mut self) -> Result<RgbaImage, CaptureError> {
+        self.n += 1;
+        let shift = (self.n * 7) % 640;
+        Ok(RgbaImage::from_fn(640, 360, |x, y| {
+            let bar = if x >= shift && x < shift + 40 { 255 } else { 0 };
+            Rgba([(x % 256) as u8, (y % 256) as u8, bar, 255])
+        }))
+    }
+}
+
+/// 驱动一个 Rtc：drain 输出，收包或超时喂输入。返回收集到的事件。
+fn drive(rtc: &mut Rtc, socket: &UdpSocket, buf: &mut [u8]) -> Vec<Event> {
+    let mut events = Vec::new();
+    let timeout = loop {
+        match rtc.poll_output().unwrap() {
+            Output::Timeout(t) => break t,
+            Output::Transmit(t) => {
+                socket.send_to(&t.contents, t.destination).unwrap();
+            }
+            Output::Event(e) => events.push(e),
+        }
+    };
+    let wait = timeout
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1))
+        .min(Duration::from_millis(10));
+    socket.set_read_timeout(Some(wait)).unwrap();
+    match socket.recv_from(buf) {
+        Ok((n, source)) => {
+            rtc.handle_input(Input::Receive(
+                Instant::now(),
+                Receive {
+                    proto: Protocol::Udp,
+                    source,
+                    destination: socket.local_addr().unwrap(),
+                    contents: (&buf[..n]).try_into().unwrap(),
+                },
+            ))
+            .unwrap();
+        }
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+            rtc.handle_input(Input::Timeout(Instant::now())).unwrap();
+        }
+        Err(e) => panic!("recv: {e}"),
+    }
+    events
+}
+
+#[test]
+fn loopback_media_and_input() {
+    // 1. 主控端（mock viewer）：recvonly 视频 + input 数据通道
+    let viewer_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut viewer = Rtc::builder()
+        .clear_codecs()
+        .enable_h264(true)
+        .build(Instant::now());
+    viewer
+        .add_local_candidate(Candidate::host(viewer_socket.local_addr().unwrap(), "udp").unwrap());
+    let mut changes = viewer.sdp_api();
+    let _video_mid = changes.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let input_cid = changes.add_channel("input".to_string());
+    let (offer, pending) = changes.apply().unwrap();
+
+    // 2. 被控端接受 offer
+    let (host, answer_sdp) = HostSession::accept(&offer.to_sdp_string()).unwrap();
+    viewer
+        .sdp_api()
+        .accept_answer(pending, SdpAnswer::from_sdp_string(&answer_sdp).unwrap())
+        .unwrap();
+
+    // 3. 被控端线程跑真实管线（合成捕获 + 真编码器 + 记录注入器）
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let injector = Arc::new(Mutex::new(RecordingInjector::default()));
+    let inj2 = injector.clone();
+    let host_thread = std::thread::spawn(move || {
+        let encoder = OpenH264Encoder::new(1_000_000, 30).unwrap();
+        host.run(MockCapture { n: 0 }, encoder, inj2, stop2, 30)
+    });
+
+    // 4. 主控端循环：收媒体解码、发输入事件
+    let mut buf = vec![0u8; 2000];
+    let mut decoder = Decoder::new().unwrap();
+    let mut decoded_frames = 0u32;
+    let mut input_sent = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+
+    while Instant::now() < deadline && decoded_frames < 10 {
+        let events = drive(&mut viewer, &viewer_socket, &mut buf);
+        for ev in events {
+            match ev {
+                Event::ChannelOpen(cid, label) if cid == input_cid && !input_sent => {
+                    assert_eq!(label, "input");
+                    let evs = [
+                        InputEvent::MouseMove { x: 0.5, y: 0.5 },
+                        InputEvent::MouseButton { button: MouseButton::Left, pressed: true },
+                        InputEvent::Key { code: "KeyA".into(), pressed: true },
+                    ];
+                    for e in &evs {
+                        let bytes = serde_json::to_vec(e).unwrap();
+                        let _ = viewer.channel(cid).unwrap().write(false, &bytes);
+                    }
+                    input_sent = true;
+                }
+                Event::MediaData(m) if m.contiguous => {
+                    for nal in nal_units(&m.data) {
+                        if let Ok(Some(yuv)) = decoder.decode(nal) {
+                            assert_eq!(yuv.dimensions(), (640, 360));
+                            decoded_frames += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let host_result = host_thread.join().unwrap();
+    assert!(decoded_frames >= 10, "decoded only {decoded_frames} frames");
+    assert!(input_sent, "input channel never opened");
+    host_result.unwrap();
+
+    let recorded = injector.lock().unwrap();
+    assert!(recorded.events.iter().any(|e| matches!(e, InputEvent::MouseMove { .. })));
+    assert!(recorded.events.iter().any(|e| matches!(e, InputEvent::Key { code, .. } if code == "KeyA")));
+}

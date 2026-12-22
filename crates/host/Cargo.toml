@@ -1,0 +1,15 @@
+[package]
+name = "rd-host"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rd-protocol = { workspace = true }
+rd-core = { workspace = true }
+str0m = { workspace = true }
+thiserror = { workspace = true }
+serde_json = { workspace = true }
+image = { workspace = true }
+
+[dev-dependencies]
+openh264 = { workspace = true }
