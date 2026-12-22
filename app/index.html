@@ -3,17 +3,37 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Remote Desktop M1 回环</title>
+    <title>Remote Desktop</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <main>
-      <h1>M1 回环远控</h1>
-      <p>点击连接后，下方视频显示本机屏幕（镜像属正常）。在视频上移动/点击鼠标、敲键盘，会真实作用于本机。</p>
-      <button id="connect">连接回环</button>
-      <button id="disconnect" disabled>断开</button>
-      <span id="status">未连接</span>
-      <video id="screen" autoplay playsinline muted></video>
+      <header>
+        <h1>远程桌面</h1>
+        <span id="conn" class="tag">离线</span>
+      </header>
+      <section class="panels">
+        <div class="panel">
+          <h2>本机（被控）</h2>
+          <div class="row"><span>识别码</span><strong id="myid">—</strong></div>
+          <div class="row"><span>验证码</span><strong id="code">—</strong><button id="refresh">刷新</button></div>
+          <div id="hoststatus" class="muted">等待连接…</div>
+        </div>
+        <div class="panel">
+          <h2>连接远程（主控）</h2>
+          <input id="target" placeholder="远程识别码（9位）" inputmode="numeric" />
+          <input id="remotecode" placeholder="验证码（6位）" inputmode="numeric" />
+          <button id="connect">连接</button>
+          <div id="viewerstatus" class="muted"></div>
+        </div>
+      </section>
+      <section id="session" hidden>
+        <div class="toolbar">
+          <span id="sessioninfo"></span>
+          <button id="disconnect">断开</button>
+        </div>
+        <video id="screen" autoplay playsinline muted></video>
+      </section>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

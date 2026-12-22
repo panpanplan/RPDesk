@@ -90,7 +90,10 @@ fn loopback_media_and_input() {
     let (offer, pending) = changes.apply().unwrap();
 
     // 2. 被控端接受 offer
-    let (host, answer_sdp) = HostSession::accept(&offer.to_sdp_string()).unwrap();
+    let (host, answer_sdp) = HostSession::accept(
+        &offer.to_sdp_string(),
+        &[std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+    ).unwrap();
     viewer
         .sdp_api()
         .accept_answer(pending, SdpAnswer::from_sdp_string(&answer_sdp).unwrap())

@@ -28,6 +28,7 @@ pub enum ServerMessage {
     Requested { session: String },
     IncomingRequest { session: String, from: String },
     Challenge { session: String, nonce: String },
+    Auth { session: String, response: String },
     AuthResult { session: String, ok: bool, reason: Option<String> },
     Signal { session: String, payload: SignalPayload },
     Error { code: String, message: String },

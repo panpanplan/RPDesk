@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol", "crates/core", "crates/host", "app/src-tauri"]
+members = ["crates/protocol", "crates/core", "crates/host", "crates/server", "app/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +19,8 @@ sha2 = "0.10"
 hex = "0.4"
 rand = "0.9"
 uuid = { version = "1", features = ["v4"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+rd-server = { path = "crates/server" }
 rd-protocol = { path = "crates/protocol" }
 rd-core = { path = "crates/core" }
 rd-host = { path = "crates/host" }

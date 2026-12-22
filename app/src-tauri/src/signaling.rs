@@ -1,0 +1,114 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use rd_protocol::signaling::{ClientMessage, ServerMessage};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter, Manager as _};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::rtc::Manager;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Identity {
+    pub id: Option<String>,
+    pub secret: String,
+}
+
+impl Identity {
+    pub fn secret_hash(&self) -> String {
+        hex::encode(Sha256::digest(self.secret.as_bytes()))
+    }
+}
+
+fn identity_path(app: &AppHandle) -> PathBuf {
+    let dir = app.path().app_data_dir().expect("app data dir");
+    std::fs::create_dir_all(&dir).ok();
+    dir.join("identity.json")
+}
+
+pub fn load_or_create_identity(app: &AppHandle) -> Identity {
+    let path = identity_path(app);
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(id) = serde_json::from_str::<Identity>(&text) {
+            return id;
+        }
+    }
+    let id = Identity { id: None, secret: uuid::Uuid::new_v4().to_string() };
+    std::fs::write(&path, serde_json::to_string(&id).unwrap()).ok();
+    id
+}
+
+pub fn save_identity(app: &AppHandle, identity: &Identity) {
+    std::fs::write(identity_path(app), serde_json::to_string(identity).unwrap()).ok();
+}
+
+#[derive(Clone, Serialize)]
+struct ConnState {
+    state: String,
+}
+
+/// 信令连接主循环：连接→注册→读消息交给 Manager / 写队列发出。断线指数退避重连。
+pub async fn run(
+    app: AppHandle,
+    manager: Arc<Manager>,
+    url: String,
+    mut out_rx: mpsc::UnboundedReceiver<ClientMessage>,
+) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let _ = app.emit("sig://state", ConnState { state: "connecting".into() });
+        match tokio_tungstenite::connect_async(&url).await {
+            Ok((ws, _)) => {
+                backoff = Duration::from_secs(1);
+                let (mut sink, mut stream) = ws.split();
+                let mut identity = load_or_create_identity(&app);
+                let reg = ClientMessage::Register {
+                    id: identity.id.clone(),
+                    secret_hash: Some(identity.secret_hash()),
+                };
+                if sink.send(Message::Text(serde_json::to_string(&reg).unwrap().into())).await.is_err() {
+                    continue;
+                }
+                let _ = app.emit("sig://state", ConnState { state: "online".into() });
+                loop {
+                    tokio::select! {
+                        incoming = stream.next() => {
+                            match incoming {
+                                Some(Ok(Message::Text(t))) => {
+                                    if let Ok(sm) = serde_json::from_str::<ServerMessage>(&t) {
+                                        if let ServerMessage::Registered { id } = &sm {
+                                            identity.id = Some(id.clone());
+                                            save_identity(&app, &identity);
+                                        }
+                                        manager.on_message(sm, &app);
+                                    }
+                                }
+                                Some(Ok(Message::Close(_))) | None => break,
+                                Some(Err(_)) => break,
+                                _ => {}
+                            }
+                        }
+                        out = out_rx.recv() => {
+                            match out {
+                                Some(cm) => {
+                                    if sink.send(Message::Text(serde_json::to_string(&cm).unwrap().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                None => return,
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        let _ = app.emit("sig://state", ConnState { state: "offline".into() });
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(15));
+    }
+}

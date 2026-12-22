@@ -17,3 +17,9 @@ serde_json = { workspace = true }
 rd-protocol = { workspace = true }
 rd-core = { workspace = true }
 rd-host = { workspace = true }
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+sha2 = { workspace = true }
+hex = { workspace = true }
+uuid = { workspace = true }

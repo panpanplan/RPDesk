@@ -1,4 +1,4 @@
-use std::net::UdpSocket;
+use std::net::{IpAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,24 +32,48 @@ pub struct HostSession {
     rtc: Rtc,
     socket: UdpSocket,
     video_mid: Option<Mid>,
+    dest_addr: std::net::SocketAddr,
+}
+
+/// 非回环 IPv4 网卡地址（M2 局域网候选）。
+pub fn lan_ips() -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for i in ifaces {
+            if let if_addrs::IfAddr::V4(v4) = i.addr {
+                if !v4.ip.is_loopback() {
+                    out.push(IpAddr::V4(v4.ip));
+                }
+            }
+        }
+    }
+    out
 }
 
 impl HostSession {
     /// 接受主控端 offer，返回 (会话, answer SDP)。
-    /// 只启用 H264；绑定本机 UDP 端口并把 host candidate 写入 answer（非 trickle，M1 回环够用）。
-    pub fn accept(offer_sdp: &str) -> Result<(Self, String), HostError> {
-        // M1 回环：绑定 loopback。M2 换成真实网卡候选 + STUN/TURN。
-        let socket = UdpSocket::bind("127.0.0.1:0")?;
+    /// 只启用 H264；绑定 0.0.0.0 并把 advertise_ips 的 host candidate 写入 answer（非 trickle）。
+    pub fn accept(offer_sdp: &str, advertise_ips: &[IpAddr]) -> Result<(Self, String), HostError> {
+        let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_nonblocking(false)?;
+        let port = socket.local_addr()?.port();
         let mut rtc = Rtc::builder()
             .clear_codecs()
             .enable_h264(true)
             .build(Instant::now());
-        rtc.add_local_candidate(Candidate::host(socket.local_addr()?, "udp")?);
+        let ips: Vec<IpAddr> = if advertise_ips.is_empty() {
+            vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]
+        } else {
+            advertise_ips.to_vec()
+        };
+        let dest_addr = std::net::SocketAddr::new(ips[0], port);
+        for ip in ips {
+            rtc.add_local_candidate(Candidate::host(std::net::SocketAddr::new(ip, port), "udp")?);
+        }
         let offer = SdpOffer::from_sdp_string(offer_sdp)?;
         let answer = rtc.sdp_api().accept_offer(offer)?;
 
-        let mut session = Self { rtc, socket, video_mid: None };
+        let mut session = Self { rtc, socket, video_mid: None, dest_addr };
         // accept_offer 是 mutation：drain 并把产生的包发出去（ICE 可能立即开始）
         let (_timeout, events) = session.drain()?;
         for ev in events {
@@ -142,7 +166,7 @@ impl HostSession {
                     let receive = Receive {
                         proto: Protocol::Udp,
                         source,
-                        destination: self.socket.local_addr()?,
+                        destination: self.dest_addr,
                         contents: (&buf[..n])
                             .try_into()
                             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "packet too large"))?,

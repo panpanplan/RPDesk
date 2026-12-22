@@ -1,96 +1,111 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
-const video = document.getElementById("screen") as HTMLVideoElement;
-const connectBtn = document.getElementById("connect") as HTMLButtonElement;
-const disconnectBtn = document.getElementById("disconnect") as HTMLButtonElement;
-const statusEl = document.getElementById("status") as HTMLSpanElement;
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const conn = $<HTMLSpanElement>("conn");
+const myid = $<HTMLElement>("myid");
+const code = $<HTMLElement>("code");
+const hoststatus = $<HTMLDivElement>("hoststatus");
+const viewerstatus = $<HTMLDivElement>("viewerstatus");
+const target = $<HTMLInputElement>("target");
+const remotecode = $<HTMLInputElement>("remotecode");
+const sessionSec = $<HTMLElement>("session");
+const sessioninfo = $<HTMLSpanElement>("sessioninfo");
+const video = $<HTMLVideoElement>("screen");
 
 let pc: RTCPeerConnection | null = null;
 let dc: RTCDataChannel | null = null;
+let currentSession: string | null = null;
 
-function send(ev: unknown) {
+function sendInput(ev: unknown) {
   if (dc?.readyState === "open") dc.send(JSON.stringify(ev));
 }
 
-function waitIceComplete(pc: RTCPeerConnection): Promise<void> {
-  if (pc.iceGatheringState === "complete") return Promise.resolve();
-  return new Promise((resolve) => {
+function waitIceComplete(p: RTCPeerConnection): Promise<void> {
+  if (p.iceGatheringState === "complete") return Promise.resolve();
+  return new Promise((res) => {
     const check = () => {
-      if (pc.iceGatheringState === "complete") {
-        pc.removeEventListener("icegatheringstatechange", check);
-        resolve();
+      if (p.iceGatheringState === "complete") {
+        p.removeEventListener("icegatheringstatechange", check);
+        res();
       }
     };
-    pc.addEventListener("icegatheringstatechange", check);
-    setTimeout(resolve, 3000); // 兜底：3s 后带着已有候选继续
+    p.addEventListener("icegatheringstatechange", check);
+    setTimeout(res, 3000);
   });
 }
 
-async function connect() {
-  statusEl.textContent = "连接中…";
+async function startViewer(session: string) {
+  currentSession = session;
   pc = new RTCPeerConnection({ iceServers: [] });
   pc.addTransceiver("video", { direction: "recvonly" });
   dc = pc.createDataChannel("input");
-  dc.onopen = () => (statusEl.textContent = "已连接（输入通道就绪）");
-  pc.ontrack = (e) => {
-    video.srcObject = e.streams[0];
-    video.play().catch(() => {});
+  dc.onopen = () => {
+    viewerstatus.textContent = "已连接";
+    sessionSec.hidden = false;
+    sessioninfo.textContent = `会话 ${session.slice(0, 8)}`;
   };
+  pc.ontrack = (e) => { video.srcObject = e.streams[0]; video.play().catch(() => {}); };
   pc.oniceconnectionstatechange = () => {
-    if (pc?.iceConnectionState === "failed" || pc?.iceConnectionState === "disconnected") {
-      statusEl.textContent = "连接断开";
-    }
+    if (pc?.iceConnectionState === "failed" || pc?.iceConnectionState === "disconnected") viewerstatus.textContent = "连接断开";
   };
-
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
   await waitIceComplete(pc);
-  const answer = await invoke<string>("loopback_connect", { sdp: pc.localDescription!.sdp });
-  await pc.setRemoteDescription({ type: "answer", sdp: answer });
-
-  connectBtn.disabled = true;
-  disconnectBtn.disabled = false;
+  await invoke("viewer_signal", { session, sdp: pc.localDescription!.sdp });
 }
 
-function disconnect() {
-  invoke("loopback_stop").catch(() => {});
-  pc?.close();
-  pc = null;
-  dc = null;
+function teardown() {
+  pc?.close(); pc = null; dc = null;
   video.srcObject = null;
-  connectBtn.disabled = false;
-  disconnectBtn.disabled = true;
-  statusEl.textContent = "未连接";
+  sessionSec.hidden = true;
+  currentSession = null;
 }
 
-connectBtn.addEventListener("click", () => connect().catch((e) => (statusEl.textContent = `失败: ${e}`)));
-disconnectBtn.addEventListener("click", disconnect);
+$("connect").addEventListener("click", async () => {
+  const t = target.value.trim();
+  const c = remotecode.value.trim();
+  if (t.length !== 9 || c.length !== 6) { viewerstatus.textContent = "请输入 9 位识别码和 6 位验证码"; return; }
+  viewerstatus.textContent = "请求中…";
+  await invoke("viewer_request", { target: t, code: c });
+});
 
-// 输入捕获：仅在会话激活时发送
+$("refresh").addEventListener("click", async () => { code.textContent = await invoke<string>("refresh_code"); });
+$("disconnect").addEventListener("click", async () => {
+  if (currentSession) await invoke("disconnect", { session: currentSession });
+  teardown(); viewerstatus.textContent = "";
+});
+
+listen<{ state: string }>("sig://state", (e) => {
+  conn.textContent = e.payload.state === "online" ? "在线" : e.payload.state === "connecting" ? "连接中" : "离线";
+  conn.classList.toggle("online", e.payload.state === "online");
+});
+listen<{ id: string }>("sig://registered", (e) => { myid.textContent = e.payload.id; });
+listen<{ code: string }>("host://code", (e) => { code.textContent = e.payload.code; });
+listen<{ session: string }>("host://incoming", () => { hoststatus.textContent = "收到连接请求，认证中…"; });
+listen<{ session: string }>("host://active", () => { hoststatus.textContent = "正在被远程控制"; });
+listen<{ session: string }>("sig://requested", () => { viewerstatus.textContent = "已请求，等待认证…"; });
+listen<{ session: string; ok: boolean; reason?: string }>("sig://auth_result", async (e) => {
+  if (e.payload.ok) { viewerstatus.textContent = "认证通过，建立媒体…"; await startViewer(e.payload.session); }
+  else viewerstatus.textContent = `认证失败：${e.payload.reason ?? "验证码错误"}`;
+});
+listen<{ session: string; sdp: string; kind: string }>("sig://signal", async (e) => {
+  if (e.payload.kind === "answer" && pc) {
+    await pc.setRemoteDescription({ type: "answer", sdp: e.payload.sdp });
+  }
+});
+listen<{ code: string; message: string }>("sig://error", (e) => { viewerstatus.textContent = `错误：${e.payload.message}`; });
+
 video.addEventListener("mousemove", (e) => {
   const r = video.getBoundingClientRect();
-  send({ type: "mouse_move", x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height });
+  sendInput({ type: "mouse_move", x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height });
 });
-video.addEventListener("mousedown", (e) => {
-  e.preventDefault();
-  send({ type: "mouse_button", button: ["left", "middle", "right"][e.button] ?? "left", pressed: true });
-});
-video.addEventListener("mouseup", (e) => {
-  send({ type: "mouse_button", button: ["left", "middle", "right"][e.button] ?? "left", pressed: false });
-});
-video.addEventListener("wheel", (e) => {
-  e.preventDefault();
-  send({ type: "mouse_wheel", dx: e.deltaX, dy: e.deltaY });
-}, { passive: false });
+video.addEventListener("mousedown", (e) => { e.preventDefault(); sendInput({ type: "mouse_button", button: ["left", "middle", "right"][e.button] ?? "left", pressed: true }); });
+video.addEventListener("mouseup", (e) => { sendInput({ type: "mouse_button", button: ["left", "middle", "right"][e.button] ?? "left", pressed: false }); });
+video.addEventListener("wheel", (e) => { e.preventDefault(); sendInput({ type: "mouse_wheel", dx: e.deltaX, dy: e.deltaY }); }, { passive: false });
 video.addEventListener("contextmenu", (e) => e.preventDefault());
+window.addEventListener("keydown", (e) => { if (dc?.readyState === "open") { e.preventDefault(); sendInput({ type: "key", code: e.code, pressed: true }); } });
+window.addEventListener("keyup", (e) => { if (dc?.readyState === "open") { e.preventDefault(); sendInput({ type: "key", code: e.code, pressed: false }); } });
 
-window.addEventListener("keydown", (e) => {
-  if (!dc || dc.readyState !== "open") return;
-  e.preventDefault();
-  send({ type: "key", code: e.code, pressed: true });
-});
-window.addEventListener("keyup", (e) => {
-  if (!dc || dc.readyState !== "open") return;
-  e.preventDefault();
-  send({ type: "key", code: e.code, pressed: false });
-});
+invoke<string>("get_code").then((c) => (code.textContent = c));
+invoke<string | null>("get_identity").then((id) => { if (id) myid.textContent = id; });
