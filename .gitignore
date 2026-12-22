@@ -3,3 +3,5 @@ node_modules
 dist
 app/src-tauri/gen/schemas
 *.local
+devices.db
+.tmp-*

@@ -17,6 +17,11 @@ fn get_code(manager: State<Arc<Manager>>) -> String {
 }
 
 #[tauri::command]
+fn get_state(manager: State<Arc<Manager>>) -> String {
+    manager.state()
+}
+
+#[tauri::command]
 fn refresh_code(app: tauri::AppHandle, manager: State<Arc<Manager>>) -> String {
     manager.refresh_code(&app)
 }
@@ -51,7 +56,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_identity, get_code, refresh_code, viewer_request, viewer_signal, disconnect
+            get_identity, get_code, get_state, refresh_code, viewer_request, viewer_signal, disconnect
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

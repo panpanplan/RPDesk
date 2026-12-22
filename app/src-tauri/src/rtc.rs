@@ -24,6 +24,7 @@ struct HostActive {
 struct Inner {
     my_id: Option<String>,
     code: String,
+    state: String,
     host_pending: HashMap<String, HostPending>,
     host_active: HashMap<String, HostActive>,
     viewer_code: HashMap<String, String>,
@@ -73,6 +74,7 @@ impl Manager {
             inner: Mutex::new(Inner {
                 my_id: None,
                 code: gen_code(),
+                state: "offline".into(),
                 host_pending: HashMap::new(),
                 host_active: HashMap::new(),
                 viewer_code: HashMap::new(),
@@ -93,6 +95,14 @@ impl Manager {
     }
     pub fn code(&self) -> String {
         self.inner.lock().unwrap().code.clone()
+    }
+    pub fn state(&self) -> String {
+        self.inner.lock().unwrap().state.clone()
+    }
+
+    pub fn set_state(&self, app: &AppHandle, state: &str) {
+        self.inner.lock().unwrap().state = state.to_string();
+        let _ = app.emit("sig://state", serde_json::json!({ "state": state }));
     }
 
     pub fn refresh_code(&self, app: &AppHandle) -> String {
@@ -126,6 +136,7 @@ impl Manager {
                 self.inner.lock().unwrap().my_id = Some(id.clone());
                 let _ = app.emit("sig://registered", IdPayload { id });
                 let _ = app.emit("host://code", CodePayload { code: self.code() });
+                self.set_state(app, "online");
             }
             ServerMessage::Requested { session } => {
                 let code = self.inner.lock().unwrap().pending_target_code.take();

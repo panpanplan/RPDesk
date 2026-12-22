@@ -109,3 +109,7 @@ window.addEventListener("keyup", (e) => { if (dc?.readyState === "open") { e.pre
 
 invoke<string>("get_code").then((c) => (code.textContent = c));
 invoke<string | null>("get_identity").then((id) => { if (id) myid.textContent = id; });
+invoke<string>("get_state").then((s) => {
+  conn.textContent = s === "online" ? "在线" : s === "connecting" ? "连接中" : "离线";
+  conn.classList.toggle("online", s === "online");
+});

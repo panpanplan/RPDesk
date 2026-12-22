@@ -6,7 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use rd_protocol::signaling::{ClientMessage, ServerMessage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter, Manager as _};
+use tauri::{AppHandle, Manager as _};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -25,7 +25,11 @@ impl Identity {
 }
 
 fn identity_path(app: &AppHandle) -> PathBuf {
-    let dir = app.path().app_data_dir().expect("app data dir");
+    // RD_DATA_DIR 覆盖：便于同机多开测试不同设备身份。
+    let dir = match std::env::var("RD_DATA_DIR") {
+        Ok(d) => PathBuf::from(d),
+        Err(_) => app.path().app_data_dir().expect("app data dir"),
+    };
     std::fs::create_dir_all(&dir).ok();
     dir.join("identity.json")
 }
@@ -46,11 +50,6 @@ pub fn save_identity(app: &AppHandle, identity: &Identity) {
     std::fs::write(identity_path(app), serde_json::to_string(identity).unwrap()).ok();
 }
 
-#[derive(Clone, Serialize)]
-struct ConnState {
-    state: String,
-}
-
 /// 信令连接主循环：连接→注册→读消息交给 Manager / 写队列发出。断线指数退避重连。
 pub async fn run(
     app: AppHandle,
@@ -60,7 +59,7 @@ pub async fn run(
 ) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        let _ = app.emit("sig://state", ConnState { state: "connecting".into() });
+        manager.set_state(&app, "connecting");
         match tokio_tungstenite::connect_async(&url).await {
             Ok((ws, _)) => {
                 backoff = Duration::from_secs(1);
@@ -73,7 +72,7 @@ pub async fn run(
                 if sink.send(Message::Text(serde_json::to_string(&reg).unwrap().into())).await.is_err() {
                     continue;
                 }
-                let _ = app.emit("sig://state", ConnState { state: "online".into() });
+                manager.set_state(&app, "online");
                 loop {
                     tokio::select! {
                         incoming = stream.next() => {
@@ -107,7 +106,7 @@ pub async fn run(
             }
             Err(_) => {}
         }
-        let _ = app.emit("sig://state", ConnState { state: "offline".into() });
+        manager.set_state(&app, "offline");
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(15));
     }
