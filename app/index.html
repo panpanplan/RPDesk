@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Remote Desktop M1 回环</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main>
+      <h1>M1 回环远控</h1>
+      <p>点击连接后，下方视频显示本机屏幕（镜像属正常）。在视频上移动/点击鼠标、敲键盘，会真实作用于本机。</p>
+      <button id="connect">连接回环</button>
+      <button id="disconnect" disabled>断开</button>
+      <span id="status">未连接</span>
+      <video id="screen" autoplay playsinline muted></video>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

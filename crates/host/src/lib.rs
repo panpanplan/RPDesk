@@ -119,7 +119,7 @@ impl HostSession {
                     let img = capture.capture().map_err(|e| HostError::Capture(e.to_string()))?;
                     let data = encoder.encode(&img).map_err(|e| HostError::Encode(e.to_string()))?;
                     if !data.is_empty() {
-                        if let Some(mut writer) = self.rtc.writer(mid) {
+                        if let Some(writer) = self.rtc.writer(mid) {
                             let pt = writer.payload_params().nth(0).map(|p| p.pt());
                             if let Some(pt) = pt {
                                 let media_time = (Instant::now() - start).into();
