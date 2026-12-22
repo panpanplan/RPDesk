@@ -21,23 +21,15 @@ function sendInput(ev: unknown) {
   if (dc?.readyState === "open") dc.send(JSON.stringify(ev));
 }
 
-function waitIceComplete(p: RTCPeerConnection): Promise<void> {
-  if (p.iceGatheringState === "complete") return Promise.resolve();
-  return new Promise((res) => {
-    const check = () => {
-      if (p.iceGatheringState === "complete") {
-        p.removeEventListener("icegatheringstatechange", check);
-        res();
-      }
-    };
-    p.addEventListener("icegatheringstatechange", check);
-    setTimeout(res, 3000);
-  });
-}
+let pendingCandidates: string[] = [];
+let remoteSet = false;
 
 async function startViewer(session: string) {
   currentSession = session;
-  pc = new RTCPeerConnection({ iceServers: [] });
+  pendingCandidates = [];
+  remoteSet = false;
+  const iceServers = await invoke<any[]>("ice_servers");
+  pc = new RTCPeerConnection({ iceServers });
   pc.addTransceiver("video", { direction: "recvonly" });
   dc = pc.createDataChannel("input");
   dc.onopen = () => {
@@ -49,10 +41,30 @@ async function startViewer(session: string) {
   pc.oniceconnectionstatechange = () => {
     if (pc?.iceConnectionState === "failed" || pc?.iceConnectionState === "disconnected") viewerstatus.textContent = "连接断开";
   };
+  // trickle ICE：候选逐个发往被控端
+  pc.onicecandidate = (e) => {
+    if (e.candidate && currentSession) {
+      invoke("viewer_candidate", { session: currentSession, candidate: e.candidate.candidate }).catch(() => {});
+    }
+  };
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
-  await waitIceComplete(pc);
   await invoke("viewer_signal", { session, sdp: pc.localDescription!.sdp });
+}
+
+async function applyRemoteCandidate(candidate: string) {
+  if (!pc) return;
+  if (remoteSet) {
+    await pc.addIceCandidate({ candidate }).catch(() => {});
+  } else {
+    pendingCandidates.push(candidate);
+  }
+}
+
+async function flushCandidates() {
+  if (!pc) return;
+  for (const c of pendingCandidates) await pc.addIceCandidate({ candidate: c }).catch(() => {});
+  pendingCandidates = [];
 }
 
 function teardown() {
@@ -79,6 +91,10 @@ $("disconnect").addEventListener("click", async () => {
 listen<{ state: string }>("sig://state", (e) => {
   conn.textContent = e.payload.state === "online" ? "在线" : e.payload.state === "connecting" ? "连接中" : "离线";
   conn.classList.toggle("online", e.payload.state === "online");
+  if (e.payload.state === "online") {
+    invoke<string | null>("get_identity").then((id) => { if (id) myid.textContent = id; });
+    invoke<string>("get_code").then((c) => (code.textContent = c));
+  }
 });
 listen<{ id: string }>("sig://registered", (e) => { myid.textContent = e.payload.id; });
 listen<{ code: string }>("host://code", (e) => { code.textContent = e.payload.code; });
@@ -90,8 +106,13 @@ listen<{ session: string; ok: boolean; reason?: string }>("sig://auth_result", a
   else viewerstatus.textContent = `认证失败：${e.payload.reason ?? "验证码错误"}`;
 });
 listen<{ session: string; sdp: string; kind: string }>("sig://signal", async (e) => {
-  if (e.payload.kind === "answer" && pc) {
+  if (!pc) return;
+  if (e.payload.kind === "answer") {
     await pc.setRemoteDescription({ type: "answer", sdp: e.payload.sdp });
+    remoteSet = true;
+    await flushCandidates();
+  } else if (e.payload.kind === "candidate") {
+    await applyRemoteCandidate(e.payload.sdp);
   }
 });
 listen<{ code: string; message: string }>("sig://error", (e) => { viewerstatus.textContent = `错误：${e.payload.message}`; });

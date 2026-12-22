@@ -79,9 +79,19 @@ pub async fn run(
                             match incoming {
                                 Some(Ok(Message::Text(t))) => {
                                     if let Ok(sm) = serde_json::from_str::<ServerMessage>(&t) {
-                                        if let ServerMessage::Registered { id } = &sm {
-                                            identity.id = Some(id.clone());
-                                            save_identity(&app, &identity);
+                                        match &sm {
+                                            ServerMessage::Registered { id } => {
+                                                identity.id = Some(id.clone());
+                                                save_identity(&app, &identity);
+                                            }
+                                            ServerMessage::Error { code, .. } if code == "auth" && identity.id.is_some() => {
+                                                // 服务器不认此身份（如 DB 重置）→ 重置身份重新注册。
+                                                identity.id = None;
+                                                save_identity(&app, &identity);
+                                                let reg = ClientMessage::Register { id: None, secret_hash: Some(identity.secret_hash()) };
+                                                let _ = sink.send(Message::Text(serde_json::to_string(&reg).unwrap().into())).await;
+                                            }
+                                            _ => {}
                                         }
                                         manager.on_message(sm, &app);
                                     }

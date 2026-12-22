@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 pub enum SignalPayload {
     Offer { sdp: String },
     Answer { sdp: String },
+    Candidate { candidate: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

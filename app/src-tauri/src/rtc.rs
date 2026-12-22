@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use rd_core::capture::{primary_size, ScaledCapture, XcapCapture};
 use rd_core::encode::OpenH264Encoder;
 use rd_core::input::EnigoInjector;
-use rd_host::{lan_ips, HostSession};
+use rd_host::{lan_ips, HostSession, IceConfig};
+use rd_ice::turn::TurnConfig;
 use rd_protocol::signaling::{
     auth_response, gen_code, gen_nonce, ClientMessage, ServerMessage, SignalPayload,
 };
@@ -17,16 +18,19 @@ use tokio::sync::mpsc;
 struct HostPending {
     nonce: String,
 }
-struct HostActive {
-    stop: Arc<AtomicBool>,
+
+#[derive(Default)]
+struct HostReg {
+    stop: HashMap<String, Arc<AtomicBool>>,
+    cand_tx: HashMap<String, mpsc::UnboundedSender<String>>,
 }
 
 struct Inner {
     my_id: Option<String>,
     code: String,
     state: String,
+    ice_cfg: IceConfig,
     host_pending: HashMap<String, HostPending>,
-    host_active: HashMap<String, HostActive>,
     viewer_code: HashMap<String, String>,
     pending_target_code: Option<String>,
     auth_fails: u32,
@@ -36,6 +40,7 @@ struct Inner {
 pub struct Manager {
     inner: Mutex<Inner>,
     out_tx: mpsc::UnboundedSender<ClientMessage>,
+    host_reg: Arc<Mutex<HostReg>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -68,6 +73,18 @@ struct ErrorPayload {
     message: String,
 }
 
+fn ice_cfg_from_env() -> IceConfig {
+    let stun = std::env::var("RD_STUN").ok();
+    let turn = std::env::var("RD_TURN_SERVER").ok().map(|server| TurnConfig {
+        stun_server: stun.clone().unwrap_or_else(|| server.clone()),
+        turn_server: server,
+        username: std::env::var("RD_TURN_USER").unwrap_or_default(),
+        password: std::env::var("RD_TURN_PASS").unwrap_or_default(),
+        realm: std::env::var("RD_TURN_REALM").unwrap_or_default(),
+    });
+    IceConfig { stun_server: stun, turn }
+}
+
 impl Manager {
     pub fn new(out_tx: mpsc::UnboundedSender<ClientMessage>) -> Self {
         Self {
@@ -75,14 +92,15 @@ impl Manager {
                 my_id: None,
                 code: gen_code(),
                 state: "offline".into(),
+                ice_cfg: ice_cfg_from_env(),
                 host_pending: HashMap::new(),
-                host_active: HashMap::new(),
                 viewer_code: HashMap::new(),
                 pending_target_code: None,
                 auth_fails: 0,
                 auth_window: Instant::now(),
             }),
             out_tx,
+            host_reg: Arc::new(Mutex::new(HostReg::default())),
         }
     }
 
@@ -98,6 +116,23 @@ impl Manager {
     }
     pub fn state(&self) -> String {
         self.inner.lock().unwrap().state.clone()
+    }
+
+    pub fn ice_servers_json(&self) -> serde_json::Value {
+        let inner = self.inner.lock().unwrap();
+        let cfg = &inner.ice_cfg;
+        let mut servers = Vec::new();
+        if let Some(s) = &cfg.stun_server {
+            servers.push(serde_json::json!({ "urls": format!("stun:{s}") }));
+        }
+        if let Some(t) = &cfg.turn {
+            servers.push(serde_json::json!({
+                "urls": format!("turn:{}", t.turn_server),
+                "username": t.username,
+                "credential": t.password,
+            }));
+        }
+        serde_json::Value::Array(servers)
     }
 
     pub fn set_state(&self, app: &AppHandle, state: &str) {
@@ -121,11 +156,19 @@ impl Manager {
         self.send(ClientMessage::Signal { session, payload: SignalPayload::Offer { sdp } });
     }
 
+    pub fn viewer_candidate(&self, session: String, candidate: String) {
+        self.send(ClientMessage::Signal { session, payload: SignalPayload::Candidate { candidate } });
+    }
+
     pub fn disconnect(&self, session: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(active) = inner.host_active.remove(session) {
-            active.stop.store(true, Ordering::Relaxed);
+        {
+            let mut reg = self.host_reg.lock().unwrap();
+            if let Some(stop) = reg.stop.remove(session) {
+                stop.store(true, Ordering::Relaxed);
+            }
+            reg.cand_tx.remove(session);
         }
+        let mut inner = self.inner.lock().unwrap();
         inner.host_pending.remove(session);
         inner.viewer_code.remove(session);
     }
@@ -156,7 +199,6 @@ impl Manager {
                 });
             }
             ServerMessage::Challenge { session, nonce } => {
-                // 主控侧：用暂存的验证码计算响应并回 Auth。
                 let code = self.inner.lock().unwrap().viewer_code.get(&session).cloned();
                 if let Some(c) = code {
                     let response = auth_response(&c, &nonce);
@@ -173,6 +215,15 @@ impl Manager {
                 SignalPayload::Offer { sdp } => self.start_host(session, sdp, app),
                 SignalPayload::Answer { sdp } => {
                     let _ = app.emit("sig://signal", SignalPayloadEv { session, sdp, kind: "answer".into() });
+                }
+                SignalPayload::Candidate { candidate } => {
+                    // 有活跃 host 会话 → 注入被控端；否则是主控收到的 host 候选 → 下发前端。
+                    let tx = self.host_reg.lock().unwrap().cand_tx.get(&session).cloned();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(candidate);
+                    } else {
+                        let _ = app.emit("sig://signal", SignalPayloadEv { session, sdp: candidate, kind: "candidate".into() });
+                    }
                 }
             },
             ServerMessage::Error { code, message } => {
@@ -224,25 +275,58 @@ impl Manager {
             Err(_) => return,
         };
         let ips = lan_ips();
-        let (host, answer) = match HostSession::accept(&sdp, &ips) {
-            Ok(x) => x,
-            Err(_) => return,
-        };
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
+        let ice_cfg = self.inner.lock().unwrap().ice_cfg.clone();
+        let out_tx = self.out_tx.clone();
+        let host_reg = self.host_reg.clone();
+        let app2 = app.clone();
+        // 专用 std 线程 + current-thread runtime：XcapCapture(Monitor) 非 Send，
+        // 不能放要求 Send 的 async spawn；block_on 在当前线程驱动 async run 无 Send 约束。
         std::thread::spawn(move || {
-            let capture = match XcapCapture::primary() {
-                Ok(c) => ScaledCapture::new(c, (1280, 720)),
-                Err(_) => return,
-            };
-            let encoder = match OpenH264Encoder::new(2_000_000, 30) {
-                Ok(e) => e,
-                Err(_) => return,
-            };
-            let _ = host.run(capture, encoder, injector, stop2, 30);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(async move {
+                let (cand_tx, cand_rx) = mpsc::unbounded_channel();
+                let stop = Arc::new(AtomicBool::new(false));
+                {
+                    let mut reg = host_reg.lock().unwrap();
+                    reg.cand_tx.insert(session.clone(), cand_tx);
+                    reg.stop.insert(session.clone(), stop.clone());
+                }
+                let sess = session.clone();
+                let tx = out_tx.clone();
+                let on_cand = move |c: String| {
+                    let _ = tx.send(ClientMessage::Signal {
+                        session: sess.clone(),
+                        payload: SignalPayload::Candidate { candidate: c },
+                    });
+                };
+                let (host, answer) = match HostSession::accept(&sdp, &ips, &ice_cfg, on_cand).await {
+                    Ok(x) => x,
+                    Err(e) => {
+                        eprintln!("host accept failed: {e}");
+                        return;
+                    }
+                };
+                let _ = out_tx.send(ClientMessage::Signal {
+                    session: session.clone(),
+                    payload: SignalPayload::Answer { sdp: answer },
+                });
+                let _ = app2.emit("host://active", SessionPayload { session: session.clone() });
+                let capture = match XcapCapture::primary() {
+                    Ok(c) => ScaledCapture::new(c, (1280, 720)),
+                    Err(_) => return,
+                };
+                let encoder = match OpenH264Encoder::new(2_000_000, 30) {
+                    Ok(e) => e,
+                    Err(_) => return,
+                };
+                let _ = host.run(capture, encoder, injector, stop, 30, (500_000, 4_000_000), cand_rx).await;
+                let mut reg = host_reg.lock().unwrap();
+                reg.stop.remove(&session);
+                reg.cand_tx.remove(&session);
+            });
         });
-        self.inner.lock().unwrap().host_active.insert(session.clone(), HostActive { stop });
-        self.send(ClientMessage::Signal { session: session.clone(), payload: SignalPayload::Answer { sdp: answer } });
-        let _ = app.emit("host://active", SessionPayload { session });
     }
 }

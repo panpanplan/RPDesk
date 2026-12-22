@@ -37,6 +37,16 @@ fn viewer_signal(session: String, sdp: String, manager: State<Arc<Manager>>) {
 }
 
 #[tauri::command]
+fn viewer_candidate(session: String, candidate: String, manager: State<Arc<Manager>>) {
+    manager.viewer_candidate(session, candidate);
+}
+
+#[tauri::command]
+fn ice_servers(manager: State<Arc<Manager>>) -> serde_json::Value {
+    manager.ice_servers_json()
+}
+
+#[tauri::command]
 fn disconnect(session: String, manager: State<Arc<Manager>>) {
     manager.disconnect(&session);
 }
@@ -56,7 +66,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            get_identity, get_code, get_state, refresh_code, viewer_request, viewer_signal, disconnect
+            get_identity, get_code, get_state, refresh_code, viewer_request, viewer_signal, viewer_candidate, ice_servers, disconnect
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
