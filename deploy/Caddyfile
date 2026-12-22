@@ -1,0 +1,4 @@
+{$DOMAIN} {
+    reverse_proxy /ws rd-server:8765
+    reverse_proxy rd-server:8765
+}

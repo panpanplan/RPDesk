@@ -1,0 +1,36 @@
+services:
+  rd-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.server
+    environment:
+      - RD_DB=/data/devices.db
+    volumes:
+      - rd-data:/data
+    ports:
+      - "8765:8765"
+    restart: unless-stopped
+
+  coturn:
+    image: coturn/coturn:latest
+    network_mode: host
+    volumes:
+      - ./coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - ./certs:/etc/coturn:ro
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:latest
+    ports:
+      - "443:443"
+      - "80:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    environment:
+      - DOMAIN=${DOMAIN}
+    restart: unless-stopped
+
+volumes:
+  rd-data: {}
+  caddy-data: {}

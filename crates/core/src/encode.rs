@@ -15,12 +15,14 @@ pub trait VideoEncoder: Send {
     /// 输入 RGBA 帧，输出 Annex-B H.264（含起始码）。可能返回空 Vec（编码器跳帧）。
     fn encode(&mut self, frame: &RgbaImage) -> Result<Vec<u8>, EncodeError>;
     fn force_keyframe(&mut self);
+    fn set_bitrate(&mut self, bps: u32);
 }
 
 pub struct OpenH264Encoder {
     encoder: Encoder,
     yuv: YUVBuffer,
     dims: (u32, u32),
+    fps: u32,
 }
 
 impl OpenH264Encoder {
@@ -37,6 +39,7 @@ impl OpenH264Encoder {
             encoder,
             yuv: YUVBuffer::new(2, 2),
             dims: (0, 0),
+            fps,
         })
     }
 }
@@ -66,6 +69,13 @@ impl VideoEncoder for OpenH264Encoder {
 
     fn force_keyframe(&mut self) {
         self.encoder.force_intra_frame();
+    }
+
+    fn set_bitrate(&mut self, bps: u32) {
+        // openh264 安全 API 无动态 set_bitrate：重建编码器应用新码率（首帧刷新为 IDR）。
+        if let Ok(enc) = OpenH264Encoder::new(bps, self.fps) {
+            self.encoder = enc.encoder;
+        }
     }
 }
 
@@ -121,5 +131,16 @@ mod tests {
         let odd = RgbaImage::from_fn(65, 65, |_, _| Rgba([10, 20, 30, 255]));
         let bs = enc.encode(&odd).unwrap();
         assert!(!bs.is_empty());
+    }
+
+    #[test]
+    fn set_bitrate_keeps_encoding_valid() {
+        let mut enc = OpenH264Encoder::new(1_000_000, 30).unwrap();
+        enc.encode(&test_frame(0)).unwrap();
+        enc.set_bitrate(500_000);
+        let bs = enc.encode(&test_frame(1)).unwrap();
+        assert!(!bs.is_empty());
+        let types: Vec<u8> = nal_units(&bs).map(|n| n[3] & 0x1F).collect();
+        assert!(types.contains(&5), "rebuild should produce IDR, got {types:?}");
     }
 }

@@ -1,0 +1,15 @@
+[package]
+name = "rd-ice"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt"] }
+turn = { workspace = true }
+webrtc-util = { workspace = true }
+thiserror = { workspace = true }
+rand = { workspace = true }
+str0m = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }

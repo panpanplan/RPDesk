@@ -1,0 +1,10 @@
+FROM rust:1.100 AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release -p rd-server
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/rd-server /usr/local/bin/rd-server
+EXPOSE 8765
+CMD ["rd-server", "0.0.0.0:8765", "/data/devices.db"]
