@@ -5,6 +5,10 @@ edition.workspace = true
 
 [dependencies]
 serde = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
