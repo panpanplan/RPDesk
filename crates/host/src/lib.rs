@@ -1,4 +1,4 @@
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -6,11 +6,17 @@ use std::time::{Duration, Instant};
 use rd_core::capture::Capture;
 use rd_core::encode::VideoEncoder;
 use rd_core::input::InputInjector;
+use rd_ice::mux::IceTransport;
+use rd_ice::stun;
+use rd_ice::turn::{TurnClient, TurnConfig};
 use rd_protocol::InputEvent;
+use str0m::bwe::Bitrate;
 use str0m::change::SdpOffer;
 use str0m::media::{MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -28,14 +34,20 @@ pub enum HostError {
     Encode(String),
 }
 
-pub struct HostSession {
-    rtc: Rtc,
-    socket: UdpSocket,
-    video_mid: Option<Mid>,
-    dest_addr: std::net::SocketAddr,
+/// ICE 服务器配置（M3）。None 表示纯 host 候选（局域网/回环）。
+#[derive(Clone, Default)]
+pub struct IceConfig {
+    pub stun_server: Option<String>,
+    pub turn: Option<TurnConfig>,
 }
 
-/// 非回环 IPv4 网卡地址（M2 局域网候选）。
+pub struct HostSession {
+    rtc: Rtc,
+    transport: IceTransport,
+    video_mid: Option<Mid>,
+}
+
+/// 非回环 IPv4 网卡地址。
 pub fn lan_ips() -> Vec<IpAddr> {
     let mut out = Vec::new();
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
@@ -50,32 +62,79 @@ pub fn lan_ips() -> Vec<IpAddr> {
     out
 }
 
+async fn resolve(server: &str) -> std::io::Result<SocketAddr> {
+    tokio::net::lookup_host(server)
+        .await?
+        .next()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "resolve failed"))
+}
+
 impl HostSession {
-    /// 接受主控端 offer，返回 (会话, answer SDP)。
-    /// 只启用 H264；绑定 0.0.0.0 并把 advertise_ips 的 host candidate 写入 answer（非 trickle）。
-    pub fn accept(offer_sdp: &str, advertise_ips: &[IpAddr]) -> Result<(Self, String), HostError> {
-        let socket = UdpSocket::bind("0.0.0.0:0")?;
-        socket.set_nonblocking(false)?;
+    /// 接受 offer，收集 host/srflx/relay 候选（每得到一个调 on_candidate），返回 (会话, answer)。
+    pub async fn accept(
+        offer_sdp: &str,
+        advertise_ips: &[IpAddr],
+        ice_cfg: &IceConfig,
+        on_candidate: impl Fn(String),
+    ) -> Result<(Self, String), HostError> {
+        let socket = UdpSocket::bind("0.0.0.0:0").await?;
         let port = socket.local_addr()?.port();
         let mut rtc = Rtc::builder()
             .clear_codecs()
             .enable_h264(true)
+            .enable_bwe(Some(Bitrate::bps(2_000_000)))
             .build(Instant::now());
+
         let ips: Vec<IpAddr> = if advertise_ips.is_empty() {
             vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)]
         } else {
             advertise_ips.to_vec()
         };
-        let dest_addr = std::net::SocketAddr::new(ips[0], port);
-        for ip in ips {
-            rtc.add_local_candidate(Candidate::host(std::net::SocketAddr::new(ip, port), "udp")?);
+        let base = SocketAddr::new(ips[0], port);
+
+        // host 候选
+        for ip in &ips {
+            let c = Candidate::host(SocketAddr::new(*ip, port), "udp")?;
+            rtc.add_local_candidate(c.clone());
+            on_candidate(c.to_sdp_string());
         }
+        // srflx（在媒体 socket 上做 STUN binding）
+        if let Some(server) = &ice_cfg.stun_server {
+            if let Ok(sa) = resolve(server).await {
+                if let Ok(mapped) = stun::srflx(&socket, sa).await {
+                    if let Ok(c) = Candidate::server_reflexive(mapped, base, "udp") {
+                        rtc.add_local_candidate(c.clone());
+                        on_candidate(c.to_sdp_string());
+                    }
+                }
+            }
+        }
+        // relay（TURN）
+        let turn = if let Some(cfg) = &ice_cfg.turn {
+            match TurnClient::connect(cfg.clone()).await {
+                Ok(t) => {
+                    let relay_addr = t.relay_addr();
+                    if let Ok(c) = Candidate::relayed(relay_addr, socket.local_addr()?, "udp") {
+                        rtc.add_local_candidate(c.clone());
+                        on_candidate(c.to_sdp_string());
+                    }
+                    Some(t)
+                }
+                Err(e) => {
+                    eprintln!("turn connect failed (no relay candidate): {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let transport = IceTransport::new(socket, turn, base)?;
         let offer = SdpOffer::from_sdp_string(offer_sdp)?;
         let answer = rtc.sdp_api().accept_offer(offer)?;
 
-        let mut session = Self { rtc, socket, video_mid: None, dest_addr };
-        // accept_offer 是 mutation：drain 并把产生的包发出去（ICE 可能立即开始）
-        let (_timeout, events) = session.drain()?;
+        let mut session = Self { rtc, transport, video_mid: None };
+        let (_timeout, events) = session.drain().await?;
         for ev in events {
             if let Event::MediaAdded(m) = ev {
                 if m.kind == MediaKind::Video {
@@ -86,36 +145,64 @@ impl HostSession {
         Ok((session, answer.to_sdp_string()))
     }
 
-    /// drain poll_output 到 Timeout，发出所有 Transmit，收集事件交给调用方处理。
-    fn drain(&mut self) -> Result<(Instant, Vec<Event>), HostError> {
+    /// 注入主控 trickle 来的候选；relay 候选登记到 mux 用于发送路由。
+    pub fn add_remote_candidate(&mut self, sdp: &str) -> Result<(), HostError> {
+        let c = Candidate::from_sdp_string(sdp)?;
+        if c.kind() == str0m::CandidateKind::Relayed {
+            self.transport.add_peer_relay(c.addr());
+        }
+        self.rtc.add_remote_candidate(c);
+        Ok(())
+    }
+
+    async fn drain(&mut self) -> Result<(Instant, Vec<Event>), HostError> {
         let mut events = Vec::new();
         loop {
             match self.rtc.poll_output()? {
                 Output::Timeout(t) => return Ok((t, events)),
                 Output::Transmit(t) => {
-                    self.socket.send_to(&t.contents, t.destination)?;
+                    self.transport.send(&t.contents, t.destination).await?;
                 }
                 Output::Event(e) => events.push(e),
             }
         }
     }
 
-    /// 阻塞运行：捕获→编码→发送，处理输入/关键帧请求。stop 置位或连接断开时返回。
-    pub fn run(
+    async fn feed(&mut self, inc: rd_ice::mux::Incoming, buf: &[u8]) -> Result<(), HostError> {
+        let receive = Receive {
+            proto: Protocol::Udp,
+            source: inc.source,
+            destination: inc.dest,
+            contents: (&buf[..inc.n])
+                .try_into()
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "packet too large"))?,
+        };
+        self.rtc.handle_input(Input::Receive(Instant::now(), receive))?;
+        Ok(())
+    }
+
+    /// async 运行：捕获→编码→发送，处理输入/关键帧/BWE/候选注入。
+    pub async fn run(
         mut self,
         mut capture: impl Capture,
         mut encoder: impl VideoEncoder,
         injector: Arc<Mutex<dyn InputInjector>>,
         stop: Arc<AtomicBool>,
         fps: u32,
+        bitrate_range: (u32, u32),
+        mut candidate_rx: mpsc::UnboundedReceiver<String>,
     ) -> Result<(), HostError> {
         let frame_interval = Duration::from_millis(1000 / fps.max(1) as u64);
         let start = Instant::now();
         let mut last_frame = Instant::now() - frame_interval;
-        let mut buf = vec![0u8; 2000];
+        let mut media_buf = vec![0u8; 2000];
+        let mut turn_buf = vec![0u8; 2000];
 
-        while !stop.load(Ordering::Relaxed) && self.rtc.is_alive() {
-            let (timeout, events) = self.drain()?;
+        loop {
+            if stop.load(Ordering::Relaxed) || !self.rtc.is_alive() {
+                break;
+            }
+            let (timeout, events) = self.drain().await?;
             for ev in events {
                 match ev {
                     Event::MediaAdded(m) => {
@@ -130,6 +217,15 @@ impl HostSession {
                                 eprintln!("input inject error: {e}");
                             }
                         }
+                    }
+                    Event::EgressBitrateEstimate(kind) => {
+                        let bps = match kind {
+                            str0m::bwe::BweKind::Twcc { estimate, .. } => estimate.as_u64(),
+                            str0m::bwe::BweKind::Remb { estimate, .. } => estimate.as_u64(),
+                            _ => bitrate_range.1 as u64,
+                        } as u32;
+                        let clamped = bps.clamp(bitrate_range.0, bitrate_range.1);
+                        encoder.set_bitrate(clamped);
                     }
                     Event::IceConnectionStateChange(s) => eprintln!("ice state: {s:?}"),
                     _ => {}
@@ -152,7 +248,7 @@ impl HostSession {
                         }
                     }
                     last_frame = Instant::now();
-                    continue; // writer.write 是 mutation，回去 drain
+                    continue;
                 }
             }
 
@@ -160,23 +256,22 @@ impl HostSession {
                 .min(next_frame)
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1));
-            self.socket.set_read_timeout(Some(wait))?;
-            match self.socket.recv_from(&mut buf) {
-                Ok((n, source)) => {
-                    let receive = Receive {
-                        proto: Protocol::Udp,
-                        source,
-                        destination: self.dest_addr,
-                        contents: (&buf[..n])
-                            .try_into()
-                            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "packet too large"))?,
-                    };
-                    self.rtc.handle_input(Input::Receive(Instant::now(), receive))?;
+            let sleep = tokio::time::sleep(wait);
+            tokio::pin!(sleep);
+
+            if self.transport.has_turn() {
+                tokio::select! {
+                    r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
+                    Some(r) = self.transport.recv_turn(&mut turn_buf) => { self.feed(r?, &turn_buf).await?; }
+                    Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
+                    _ = &mut sleep => { self.rtc.handle_input(Input::Timeout(Instant::now()))?; }
                 }
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                    self.rtc.handle_input(Input::Timeout(Instant::now()))?;
+            } else {
+                tokio::select! {
+                    r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
+                    Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
+                    _ = &mut sleep => { self.rtc.handle_input(Input::Timeout(Instant::now()))?; }
                 }
-                Err(e) => return Err(e.into()),
             }
         }
         Ok(())

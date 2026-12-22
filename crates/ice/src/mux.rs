@@ -18,9 +18,8 @@ pub struct IceTransport {
 }
 
 impl IceTransport {
-    pub fn new(media: UdpSocket, turn: Option<TurnClient>) -> std::io::Result<Self> {
-        let media_addr = media.local_addr()?;
-        Ok(Self { media, media_addr, turn, peer_relays: HashSet::new() })
+    pub fn new(media: UdpSocket, turn: Option<TurnClient>, media_dest: SocketAddr) -> std::io::Result<Self> {
+        Ok(Self { media, media_addr: media_dest, turn, peer_relays: HashSet::new() })
     }
 
     pub fn media_addr(&self) -> SocketAddr {
@@ -71,7 +70,8 @@ impl IceTransport {
         let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         std_sock.set_nonblocking(true).unwrap();
         let media = UdpSocket::from_std(std_sock).unwrap();
-        Self::new(media, None).unwrap()
+        let addr = media.local_addr().unwrap();
+        Self::new(media, None, addr).unwrap()
     }
 }
 

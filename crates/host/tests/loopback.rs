@@ -74,8 +74,8 @@ fn drive(rtc: &mut Rtc, socket: &UdpSocket, buf: &mut [u8]) -> Vec<Event> {
     events
 }
 
-#[test]
-fn loopback_media_and_input() {
+#[tokio::test]
+async fn loopback_media_and_input() {
     // 1. 主控端（mock viewer）：recvonly 视频 + input 数据通道
     let viewer_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut viewer = Rtc::builder()
@@ -89,65 +89,74 @@ fn loopback_media_and_input() {
     let input_cid = changes.add_channel("input".to_string());
     let (offer, pending) = changes.apply().unwrap();
 
-    // 2. 被控端接受 offer
+    // 2. 被控端接受 offer（纯 host 候选回环）
     let (host, answer_sdp) = HostSession::accept(
         &offer.to_sdp_string(),
         &[std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
-    ).unwrap();
+        &rd_host::IceConfig::default(),
+        |_| {},
+    )
+    .await
+    .unwrap();
     viewer
         .sdp_api()
         .accept_answer(pending, SdpAnswer::from_sdp_string(&answer_sdp).unwrap())
         .unwrap();
 
-    // 3. 被控端线程跑真实管线（合成捕获 + 真编码器 + 记录注入器）
+    // 3. 被控端 tokio 任务跑真实管线
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let injector = Arc::new(Mutex::new(RecordingInjector::default()));
     let inj2 = injector.clone();
-    let host_thread = std::thread::spawn(move || {
+    let (_cand_tx, cand_rx) = tokio::sync::mpsc::unbounded_channel();
+    let host_task = tokio::spawn(async move {
         let encoder = OpenH264Encoder::new(1_000_000, 30).unwrap();
-        host.run(MockCapture { n: 0 }, encoder, inj2, stop2, 30)
+        host.run(MockCapture { n: 0 }, encoder, inj2, stop2, 30, (500_000, 4_000_000), cand_rx).await
     });
 
-    // 4. 主控端循环：收媒体解码、发输入事件
-    let mut buf = vec![0u8; 2000];
-    let mut decoder = Decoder::new().unwrap();
-    let mut decoded_frames = 0u32;
-    let mut input_sent = false;
-    let deadline = Instant::now() + Duration::from_secs(20);
-
-    while Instant::now() < deadline && decoded_frames < 10 {
-        let events = drive(&mut viewer, &viewer_socket, &mut buf);
-        for ev in events {
-            match ev {
-                Event::ChannelOpen(cid, label) if cid == input_cid && !input_sent => {
-                    assert_eq!(label, "input");
-                    let evs = [
-                        InputEvent::MouseMove { x: 0.5, y: 0.5 },
-                        InputEvent::MouseButton { button: MouseButton::Left, pressed: true },
-                        InputEvent::Key { code: "KeyA".into(), pressed: true },
-                    ];
-                    for e in &evs {
-                        let bytes = serde_json::to_vec(e).unwrap();
-                        let _ = viewer.channel(cid).unwrap().write(false, &bytes);
+    // 4. 主控端阻塞驱动循环（std socket）放 spawn_blocking
+    let (decoded_frames, input_sent) = tokio::task::spawn_blocking(move || {
+        let mut buf = vec![0u8; 2000];
+        let mut decoder = Decoder::new().unwrap();
+        let mut decoded_frames = 0u32;
+        let mut input_sent = false;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline && decoded_frames < 10 {
+            let events = drive(&mut viewer, &viewer_socket, &mut buf);
+            for ev in events {
+                match ev {
+                    Event::ChannelOpen(cid, label) if cid == input_cid && !input_sent => {
+                        assert_eq!(label, "input");
+                        let evs = [
+                            InputEvent::MouseMove { x: 0.5, y: 0.5 },
+                            InputEvent::MouseButton { button: MouseButton::Left, pressed: true },
+                            InputEvent::Key { code: "KeyA".into(), pressed: true },
+                        ];
+                        for e in &evs {
+                            let bytes = serde_json::to_vec(e).unwrap();
+                            let _ = viewer.channel(cid).unwrap().write(false, &bytes);
+                        }
+                        input_sent = true;
                     }
-                    input_sent = true;
-                }
-                Event::MediaData(m) if m.contiguous => {
-                    for nal in nal_units(&m.data) {
-                        if let Ok(Some(yuv)) = decoder.decode(nal) {
-                            assert_eq!(yuv.dimensions(), (640, 360));
-                            decoded_frames += 1;
+                    Event::MediaData(m) if m.contiguous => {
+                        for nal in nal_units(&m.data) {
+                            if let Ok(Some(yuv)) = decoder.decode(nal) {
+                                assert_eq!(yuv.dimensions(), (640, 360));
+                                decoded_frames += 1;
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
-    }
+        (decoded_frames, input_sent)
+    })
+    .await
+    .unwrap();
 
     stop.store(true, Ordering::Relaxed);
-    let host_result = host_thread.join().unwrap();
+    let host_result = host_task.await.unwrap();
     assert!(decoded_frames >= 10, "decoded only {decoded_frames} frames");
     assert!(input_sent, "input channel never opened");
     host_result.unwrap();
