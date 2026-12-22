@@ -86,6 +86,7 @@ async fn loopback_media_and_input() {
         .add_local_candidate(Candidate::host(viewer_socket.local_addr().unwrap(), "udp").unwrap());
     let mut changes = viewer.sdp_api();
     let _video_mid = changes.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let _audio_mid = changes.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
     let input_cid = changes.add_channel("input".to_string());
     let (offer, pending) = changes.apply().unwrap();
 
@@ -109,9 +110,10 @@ async fn loopback_media_and_input() {
     let injector = Arc::new(Mutex::new(RecordingInjector::default()));
     let inj2 = injector.clone();
     let (_cand_tx, cand_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel();
     let host_task = tokio::spawn(async move {
         let encoder = OpenH264Encoder::new(1_000_000, 30).unwrap();
-        host.run(MockCapture { n: 0 }, encoder, inj2, stop2, 30, (500_000, 4_000_000), cand_rx).await
+        host.run(MockCapture { n: 0 }, encoder, inj2, stop2, 30, (500_000, 4_000_000), cand_rx, audio_rx).await
     });
 
     // 4. 主控端阻塞驱动循环（std socket）放 spawn_blocking

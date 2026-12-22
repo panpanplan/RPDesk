@@ -45,6 +45,7 @@ pub struct HostSession {
     rtc: Rtc,
     transport: IceTransport,
     video_mid: Option<Mid>,
+    audio_mid: Option<Mid>,
 }
 
 /// 非回环 IPv4 网卡地址。
@@ -82,6 +83,7 @@ impl HostSession {
         let mut rtc = Rtc::builder()
             .clear_codecs()
             .enable_h264(true)
+            .enable_opus(true, false)
             .enable_bwe(Some(Bitrate::bps(2_000_000)))
             .build(Instant::now());
 
@@ -133,12 +135,14 @@ impl HostSession {
         let offer = SdpOffer::from_sdp_string(offer_sdp)?;
         let answer = rtc.sdp_api().accept_offer(offer)?;
 
-        let mut session = Self { rtc, transport, video_mid: None };
+        let mut session = Self { rtc, transport, video_mid: None, audio_mid: None };
         let (_timeout, events) = session.drain().await?;
         for ev in events {
             if let Event::MediaAdded(m) = ev {
-                if m.kind == MediaKind::Video {
-                    session.video_mid = Some(m.mid);
+                match m.kind {
+                    MediaKind::Video => session.video_mid = Some(m.mid),
+                    MediaKind::Audio => session.audio_mid = Some(m.mid),
+                    _ => {}
                 }
             }
         }
@@ -191,12 +195,14 @@ impl HostSession {
         fps: u32,
         bitrate_range: (u32, u32),
         mut candidate_rx: mpsc::UnboundedReceiver<String>,
+        mut audio_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     ) -> Result<(), HostError> {
         let frame_interval = Duration::from_millis(1000 / fps.max(1) as u64);
         let start = Instant::now();
         let mut last_frame = Instant::now() - frame_interval;
         let mut media_buf = vec![0u8; 2000];
         let mut turn_buf = vec![0u8; 2000];
+        let mut audio_clock: u64 = 0;
 
         loop {
             if stop.load(Ordering::Relaxed) || !self.rtc.is_alive() {
@@ -205,11 +211,11 @@ impl HostSession {
             let (timeout, events) = self.drain().await?;
             for ev in events {
                 match ev {
-                    Event::MediaAdded(m) => {
-                        if m.kind == MediaKind::Video {
-                            self.video_mid = Some(m.mid);
-                        }
-                    }
+                    Event::MediaAdded(m) => match m.kind {
+                        MediaKind::Video => self.video_mid = Some(m.mid),
+                        MediaKind::Audio => self.audio_mid = Some(m.mid),
+                        _ => {}
+                    },
                     Event::KeyframeRequest(_) => encoder.force_keyframe(),
                     Event::ChannelData(d) => {
                         if let Ok(ev) = serde_json::from_slice::<InputEvent>(&d.data) {
@@ -264,16 +270,31 @@ impl HostSession {
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
                     Some(r) = self.transport.recv_turn(&mut turn_buf) => { self.feed(r?, &turn_buf).await?; }
                     Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
+                    Some(packet) = audio_rx.recv() => { self.send_audio(packet, &mut audio_clock); }
                     _ = &mut sleep => { self.rtc.handle_input(Input::Timeout(Instant::now()))?; }
                 }
             } else {
                 tokio::select! {
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
                     Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
+                    Some(packet) = audio_rx.recv() => { self.send_audio(packet, &mut audio_clock); }
                     _ = &mut sleep => { self.rtc.handle_input(Input::Timeout(Instant::now()))?; }
                 }
             }
         }
         Ok(())
+    }
+
+    fn send_audio(&mut self, packet: Vec<u8>, audio_clock: &mut u64) {
+        if let Some(mid) = self.audio_mid {
+            if let Some(writer) = self.rtc.writer(mid) {
+                let pt = writer.payload_params().nth(0).map(|p| p.pt());
+                if let Some(pt) = pt {
+                    let audio_time = str0m::media::MediaTime::new(*audio_clock, str0m::media::Frequency::FORTY_EIGHT_KHZ);
+                    let _ = writer.write(pt, Instant::now(), audio_time, packet);
+                    *audio_clock += 960;
+                }
+            }
+        }
     }
 }
