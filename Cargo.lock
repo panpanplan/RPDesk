@@ -3986,10 +3986,12 @@ dependencies = [
  "image",
  "openh264",
  "rd-core",
+ "rd-ice",
  "rd-protocol",
  "serde_json",
  "str0m",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -4107,6 +4109,7 @@ dependencies = [
  "hex",
  "rd-core",
  "rd-host",
+ "rd-ice",
  "rd-protocol",
  "serde",
  "serde_json",
