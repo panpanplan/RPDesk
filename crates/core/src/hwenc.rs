@@ -3,12 +3,12 @@
 //! 用 MF_EVENT_FLAG_NO_WAIT 轮询事件（阻塞 GetEvent 会挂死）；首帧输出
 //! MF_E_TRANSFORM_STREAM_CHANGE 时重协商输出类型后回事件循环等下一个
 //! HaveOutput（异步 MFT 不能立即重试 ProcessOutput，否则 E_UNEXPECTED）。
-//! ICodecAPI 的 typed SetValue/VARIANT 被 Win32_System_Ole feature 门禁
-//! （本 crate 未启用），force_keyframe/set_bitrate 按 vtable 槽位 best-effort
-//! 直调（槽序已对照 windows-0.62.2 ICodecAPI_Vtbl 源码确认）。
-use windows::core::{Error, GUID, HRESULT, Interface};
+//! ICodecAPI 的 typed SetValue/VARIANT 需 Win32_System_Ole + Win32_System_Variant
+//! feature（Cargo.toml 已启用），force_keyframe/set_bitrate best-effort 调用。
+use windows::core::{Error, GUID, Interface};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Variant::{VARIANT, VT_UI4};
 
 #[derive(Debug, thiserror::Error)]
 pub enum HwError {
@@ -248,39 +248,17 @@ unsafe fn renegotiate_output(transform: &IMFTransform) -> windows::core::Result<
     Err(Error::from_hresult(MF_E_TRANSFORM_STREAM_CHANGE))
 }
 
-/// VT_UI4 VARIANT 的最小 ABI 布局。windows-0.62 的 VARIANT 类型被
-/// Win32_System_Ole feature 门禁（未启用），按 Win32 ABI 手工构造：
-/// 8 字节头（vt + 3 个 reserved）+ 8 字节 union，VT_UI4=19，ulVal 在偏移 8。
-/// 字段由 COM 侧按指针读取，Rust 侧只写。
-#[repr(C, align(8))]
-#[allow(dead_code)]
-struct VariantUi4 {
-    vt: u16,
-    reserved: [u16; 3],
-    ul_val: u32,
-    padding: u32,
-}
-
-/// best-effort 调 ICodecAPI::SetValue(VT_UI4)。typed SetValue 被 Win32_System_Ole
-/// 门禁不可用，按 vtable 槽位直调：IUnknown 3 槽 + IsSupported/IsModifiable/
-/// GetParameterRange/GetParameterValues/GetDefaultValue/GetValue 6 槽，SetValue
-/// 在第 9 槽（已对照 windows-0.62.2 ICodecAPI_Vtbl 源码确认）。失败返 false。
+/// best-effort 调 ICodecAPI::SetValue(VT_UI4)。QI/SetValue 失败返 false。
+/// windows-0.62 无 VARIANT::from(u32)，零初始化后写 vt 与 ulVal；
+/// VT_UI4 是简单值类型，无指针字段，ManuallyDrop 包装无需析构。
 unsafe fn codec_set_ui4(transform: &IMFTransform, api: &GUID, value: u32) -> bool {
     let Ok(codec) = transform.cast::<ICodecAPI>() else {
         return false;
     };
-    let this = Interface::as_raw(&codec);
-    let vtbl = *(this as *const *const usize);
-    let set_value: unsafe extern "system" fn(
-        *mut core::ffi::c_void,
-        *const GUID,
-        *const VariantUi4,
-    ) -> HRESULT = std::mem::transmute(*vtbl.add(9));
-    let var = VariantUi4 {
-        vt: 19, // VT_UI4
-        reserved: [0; 3],
-        ul_val: value,
-        padding: 0,
-    };
-    set_value(this, api, &var).is_ok()
+    let mut var = VARIANT::default();
+    // ManuallyDrop 赋值不自动 DerefMut，需显式解引用取内层结构
+    let inner = &mut *var.Anonymous.Anonymous;
+    inner.vt = VT_UI4;
+    inner.Anonymous.ulVal = value;
+    codec.SetValue(api, &var).is_ok()
 }
