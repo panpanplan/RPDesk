@@ -13,3 +13,12 @@ thiserror = { workspace = true }
 serde_json = { workspace = true }
 cpal = "0.18"
 audiopus = "0.2"
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Media_MediaFoundation",
+  "Win32_System_Com",
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi_Common",
+] }
+windows-capture = "2.0"
