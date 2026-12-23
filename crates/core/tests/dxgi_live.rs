@@ -9,4 +9,6 @@ fn dxgi_captures_nonempty() {
     assert!(w > 0 && h > 0);
     let img = cap.capture().unwrap();
     assert_eq!((img.width(), img.height()), (w, h));
+    // 桌面通常有内容；全零像素说明捕获管线没有真正产出画面
+    assert!(img.pixels().any(|p| p.0 != [0, 0, 0, 0]), "frame all zero");
 }
