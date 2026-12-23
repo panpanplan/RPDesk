@@ -322,7 +322,35 @@ impl Manager {
                     Ok(e) => e,
                     Err(_) => return,
                 };
-                let _ = host.run(capture, encoder, injector, stop, 30, (500_000, 4_000_000), cand_rx).await;
+                // 音频线程：环回捕获 → opus 编码 → 送 run loop 转发。
+                let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+                let audio_fb = rd_core::audio::FrameBuffer::default();
+                let audio_stop = stop.clone();
+                std::thread::spawn(move || {
+                    let _cap = match rd_core::audio::LoopbackCapture::start(audio_fb.clone()) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            eprintln!("audio capture unavailable: {e}");
+                            return;
+                        }
+                    };
+                    let enc = match rd_core::audio::OpusEncoder::new() {
+                        Ok(e) => e,
+                        Err(_) => return,
+                    };
+                    while !audio_stop.load(Ordering::Relaxed) {
+                        let frame = audio_fb.take_frame();
+                        if let Ok(packet) = enc.encode(&frame) {
+                            if audio_tx.send(packet).is_err() {
+                                break;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                });
+                if let Err(e) = host.run(capture, encoder, injector, stop, 30, (500_000, 4_000_000), cand_rx, audio_rx).await {
+                    eprintln!("host run ended: {e}");
+                }
                 let mut reg = host_reg.lock().unwrap();
                 reg.stop.remove(&session);
                 reg.cand_tx.remove(&session);

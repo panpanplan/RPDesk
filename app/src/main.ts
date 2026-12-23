@@ -16,6 +16,8 @@ const video = $<HTMLVideoElement>("screen");
 let pc: RTCPeerConnection | null = null;
 let dc: RTCDataChannel | null = null;
 let currentSession: string | null = null;
+let remoteAudio: HTMLAudioElement | null = null;
+let audioMuted = false;
 
 function sendInput(ev: unknown) {
   if (dc?.readyState === "open") dc.send(JSON.stringify(ev));
@@ -31,13 +33,24 @@ async function startViewer(session: string) {
   const iceServers = await invoke<any[]>("ice_servers");
   pc = new RTCPeerConnection({ iceServers });
   pc.addTransceiver("video", { direction: "recvonly" });
+  pc.addTransceiver("audio", { direction: "recvonly" });
   dc = pc.createDataChannel("input");
   dc.onopen = () => {
     viewerstatus.textContent = "已连接";
     sessionSec.hidden = false;
     sessioninfo.textContent = `会话 ${session.slice(0, 8)}`;
   };
-  pc.ontrack = (e) => { video.srcObject = e.streams[0]; video.play().catch(() => {}); };
+  pc.ontrack = (e) => {
+    if (e.track.kind === "video") {
+      video.srcObject = e.streams[0] ?? new MediaStream([e.track]);
+      video.play().catch(() => {});
+    } else {
+      remoteAudio = new Audio();
+      remoteAudio.muted = audioMuted;
+      remoteAudio.srcObject = e.streams[0] ?? new MediaStream([e.track]);
+      remoteAudio.play().catch(() => {});
+    }
+  };
   pc.oniceconnectionstatechange = () => {
     if (pc?.iceConnectionState === "failed" || pc?.iceConnectionState === "disconnected") viewerstatus.textContent = "连接断开";
   };
@@ -70,6 +83,7 @@ async function flushCandidates() {
 function teardown() {
   pc?.close(); pc = null; dc = null;
   video.srcObject = null;
+  if (remoteAudio) { remoteAudio.srcObject = null; remoteAudio = null; }
   sessionSec.hidden = true;
   currentSession = null;
 }
@@ -86,6 +100,11 @@ $("refresh").addEventListener("click", async () => { code.textContent = await in
 $("disconnect").addEventListener("click", async () => {
   if (currentSession) await invoke("disconnect", { session: currentSession });
   teardown(); viewerstatus.textContent = "";
+});
+$("mute").addEventListener("click", () => {
+  audioMuted = !audioMuted;
+  if (remoteAudio) remoteAudio.muted = audioMuted;
+  $("mute").textContent = audioMuted ? "取消静音" : "静音";
 });
 
 listen<{ state: string }>("sig://state", (e) => {
