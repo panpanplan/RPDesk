@@ -79,24 +79,35 @@ pub fn run_mf_video_loop<C: Capture>(
         }
         match enc.next_event() {
             Ok(MfEvent::NeedInput) => {
-                let img = match capture.capture() { Ok(i) => i, Err(_) => continue };
+                // NeedInput 是输入令牌，消费后必须喂帧，否则异步 MFT 停摆。有限重试 capture。
+                let mut frame = None;
+                for _ in 0..3 {
+                    if stop.load(Ordering::Relaxed) { return; }
+                    match capture.capture() {
+                        Ok(i) => { frame = Some(i); break; }
+                        Err(e) => eprintln!("mf video: capture error, retry: {e}"),
+                    }
+                }
+                let Some(img) = frame else {
+                    eprintln!("mf video: capture unavailable, stop video thread");
+                    break;
+                };
                 let nv12 = crate::color::rgba_to_nv12(img.as_raw(), img.width(), img.height());
-                if enc.process_input(&nv12).is_err() { break; }
+                if let Err(e) = enc.process_input(&nv12) {
+                    eprintln!("mf video: process_input error, stop: {e}");
+                    break;
+                }
             }
             Ok(MfEvent::HaveOutput) => {
-                if let Ok(Some(data)) = enc.process_output() {
-                    if !data.is_empty() {
-                        match video_tx.try_send(data) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {} // 丢帧保实时
-                            Err(mpsc::error::TrySendError::Closed(_)) => break,
-                        }
-                    }
+                match enc.process_output() {
+                    Ok(Some(data)) => { if !data.is_empty() { match video_tx.try_send(data) { Ok(())=>{}, Err(mpsc::error::TrySendError::Full(_))=>{}, Err(mpsc::error::TrySendError::Closed(_))=>break } } }
+                    Ok(None) => {}
+                    Err(e) => { eprintln!("mf video: process_output error, stop: {e}"); break; }
                 }
             }
             Ok(MfEvent::NoEvent) => std::thread::sleep(Duration::from_millis(1)),
             Ok(MfEvent::Other) => {}
-            Err(_) => break,
+            Err(e) => { eprintln!("mf video: next_event error, stop: {e}"); break; }
         }
     }
 }
