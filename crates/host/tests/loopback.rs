@@ -111,7 +111,7 @@ async fn loopback_media_and_input() {
     let inj2 = injector.clone();
     let (_cand_tx, cand_rx) = tokio::sync::mpsc::unbounded_channel();
     let (_audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (video_tx, video_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (video_tx, video_rx) = tokio::sync::mpsc::channel(4); // bounded：满则丢帧保实时
     let bitrate = Arc::new(std::sync::atomic::AtomicU32::new(1_000_000));
     let keyframe = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let bit2 = bitrate.clone(); let key2 = keyframe.clone(); let stop3 = stop.clone();

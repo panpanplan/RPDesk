@@ -192,7 +192,7 @@ impl HostSession {
         bitrate_range: (u32, u32),
         mut candidate_rx: mpsc::UnboundedReceiver<String>,
         mut audio_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-        mut video_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        mut video_rx: mpsc::Receiver<Vec<u8>>,
     ) -> Result<(), HostError> {
         let start = Instant::now();
         let mut media_buf = vec![0u8; 2000];
@@ -251,19 +251,7 @@ impl HostSession {
                     Some(r) = self.transport.recv_turn(&mut turn_buf) => { self.feed(r?, &turn_buf).await?; }
                     Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
                     Some(packet) = audio_rx.recv() => { self.send_audio(packet, &mut audio_clock); }
-                    Some(data) = video_rx.recv() => {
-                        if let Some(mid) = self.video_mid {
-                            if let Some(writer) = self.rtc.writer(mid) {
-                                let pt = writer.payload_params().nth(0).map(|p| p.pt());
-                                if let Some(pt) = pt {
-                                    let media_time = (Instant::now() - start).into();
-                                    if let Err(e) = writer.write(pt, Instant::now(), media_time, data) {
-                                        eprintln!("video write error: {e}");
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    Some(data) = video_rx.recv() => { self.send_video(data, start); }
                     _ = &mut sleep => { self.rtc.handle_input(Input::Timeout(Instant::now()))?; }
                 }
             } else {
@@ -271,19 +259,7 @@ impl HostSession {
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
                     Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
                     Some(packet) = audio_rx.recv() => { self.send_audio(packet, &mut audio_clock); }
-                    Some(data) = video_rx.recv() => {
-                        if let Some(mid) = self.video_mid {
-                            if let Some(writer) = self.rtc.writer(mid) {
-                                let pt = writer.payload_params().nth(0).map(|p| p.pt());
-                                if let Some(pt) = pt {
-                                    let media_time = (Instant::now() - start).into();
-                                    if let Err(e) = writer.write(pt, Instant::now(), media_time, data) {
-                                        eprintln!("video write error: {e}");
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    Some(data) = video_rx.recv() => { self.send_video(data, start); }
                     _ = &mut sleep => { self.rtc.handle_input(Input::Timeout(Instant::now()))?; }
                 }
             }
@@ -299,6 +275,21 @@ impl HostSession {
                     let audio_time = str0m::media::MediaTime::new(*audio_clock, str0m::media::Frequency::FORTY_EIGHT_KHZ);
                     let _ = writer.write(pt, Instant::now(), audio_time, packet);
                     *audio_clock += 960;
+                }
+            }
+        }
+    }
+
+    fn send_video(&mut self, data: Vec<u8>, start: Instant) {
+        if !self.rtc.is_connected() { return; }  // M-2：握手期间不写，避免陈旧 GOP 中段
+        if let Some(mid) = self.video_mid {
+            if let Some(writer) = self.rtc.writer(mid) {
+                let pt = writer.payload_params().nth(0).map(|p| p.pt());
+                if let Some(pt) = pt {
+                    let media_time = (Instant::now() - start).into();
+                    if let Err(e) = writer.write(pt, Instant::now(), media_time, data) {
+                        eprintln!("video write error: {e}");
+                    }
                 }
             }
         }
