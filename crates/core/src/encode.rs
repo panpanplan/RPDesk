@@ -1,6 +1,6 @@
 use image::RgbaImage;
 use openh264::encoder::{
-    BitRate, Encoder, EncoderConfig, FrameRate, RateControlMode, UsageType,
+    BitRate, Encoder, EncoderConfig, FrameRate, RateControlMode, SpsPpsStrategy, UsageType,
 };
 use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use openh264::OpenH264API;
@@ -32,6 +32,7 @@ impl OpenH264Encoder {
             .max_frame_rate(FrameRate::from_hz(fps as f32))
             .rate_control_mode(RateControlMode::Bitrate)
             .usage_type(UsageType::ScreenContentRealTime)
+            .sps_pps_strategy(SpsPpsStrategy::IncreasingId)
             .skip_frames(false);
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
             .map_err(|e| EncodeError::OpenH264(e.to_string()))?;
