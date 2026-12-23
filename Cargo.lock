@@ -4142,6 +4142,7 @@ dependencies = [
  "rd-protocol",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "windows 0.62.2",
  "windows-capture",
  "xcap",

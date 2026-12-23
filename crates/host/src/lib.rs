@@ -1,10 +1,8 @@
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rd_core::capture::Capture;
-use rd_core::encode::VideoEncoder;
 use rd_core::input::InputInjector;
 use rd_ice::mux::IceTransport;
 use rd_ice::stun;
@@ -184,25 +182,22 @@ impl HostSession {
         Ok(())
     }
 
-    /// async 运行：捕获→编码→发送，处理输入/关键帧/BWE/候选注入。
+    /// async 运行：video_rx/audio_rx 送入 str0m，处理输入/关键帧/BWE/候选注入。
     pub async fn run(
         mut self,
-        mut capture: impl Capture,
-        mut encoder: impl VideoEncoder,
         injector: Arc<Mutex<dyn InputInjector>>,
         stop: Arc<AtomicBool>,
-        fps: u32,
+        bitrate: Arc<AtomicU32>,
+        keyframe: Arc<AtomicBool>,
         bitrate_range: (u32, u32),
         mut candidate_rx: mpsc::UnboundedReceiver<String>,
         mut audio_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        mut video_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     ) -> Result<(), HostError> {
-        let frame_interval = Duration::from_millis(1000 / fps.max(1) as u64);
         let start = Instant::now();
-        let mut last_frame = Instant::now() - frame_interval;
         let mut media_buf = vec![0u8; 2000];
         let mut turn_buf = vec![0u8; 2000];
         let mut audio_clock: u64 = 0;
-        let mut last_keyframe = Instant::now();
 
         loop {
             if stop.load(Ordering::Relaxed) || !self.rtc.is_alive() {
@@ -215,7 +210,7 @@ impl HostSession {
                         MediaKind::Video => self.video_mid = Some(m.mid),
                         MediaKind::Audio => self.audio_mid = Some(m.mid),
                     },
-                    Event::KeyframeRequest(_) => encoder.force_keyframe(),
+                    Event::KeyframeRequest(_) => { keyframe.store(true, Ordering::Relaxed); }
                     Event::ChannelData(d) => {
                         if let Ok(ev) = serde_json::from_slice::<InputEvent>(&d.data) {
                             if let Err(e) = injector.lock().unwrap().apply(&ev) {
@@ -229,38 +224,10 @@ impl HostSession {
                             str0m::bwe::BweKind::Remb { estimate, .. } => estimate.as_u64(),
                             _ => bitrate_range.1 as u64,
                         } as u32;
-                        let clamped = bps.clamp(bitrate_range.0, bitrate_range.1);
-                        encoder.set_bitrate(clamped);
+                        bitrate.store(bps.clamp(bitrate_range.0, bitrate_range.1), Ordering::Relaxed);
                     }
                     Event::IceConnectionStateChange(s) => eprintln!("ice state: {s:?}"),
                     _ => {}
-                }
-            }
-
-            let now = Instant::now();
-            let next_frame = last_frame + frame_interval;
-            if now >= next_frame && self.rtc.is_connected() {
-                if let Some(mid) = self.video_mid {
-                    // 周期性关键帧兜底：避免首个 IDR 丢失后浏览器长时间无画面。
-                    if last_keyframe.elapsed() > Duration::from_secs(2) {
-                        encoder.force_keyframe();
-                        last_keyframe = Instant::now();
-                    }
-                    let img = capture.capture().map_err(|e| HostError::Capture(e.to_string()))?;
-                    let data = encoder.encode(&img).map_err(|e| HostError::Encode(e.to_string()))?;
-                    if !data.is_empty() {
-                        if let Some(writer) = self.rtc.writer(mid) {
-                            let pt = writer.payload_params().nth(0).map(|p| p.pt());
-                            if let Some(pt) = pt {
-                                let media_time = (Instant::now() - start).into();
-                                if let Err(e) = writer.write(pt, Instant::now(), media_time, data) {
-                                    eprintln!("video write error: {e}");
-                                }
-                            }
-                        }
-                    }
-                    last_frame = Instant::now();
-                    continue;
                 }
             }
 
@@ -273,7 +240,6 @@ impl HostSession {
             }
 
             let wait = timeout
-                .min(next_frame)
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1));
             let sleep = tokio::time::sleep(wait);
@@ -285,6 +251,19 @@ impl HostSession {
                     Some(r) = self.transport.recv_turn(&mut turn_buf) => { self.feed(r?, &turn_buf).await?; }
                     Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
                     Some(packet) = audio_rx.recv() => { self.send_audio(packet, &mut audio_clock); }
+                    Some(data) = video_rx.recv() => {
+                        if let Some(mid) = self.video_mid {
+                            if let Some(writer) = self.rtc.writer(mid) {
+                                let pt = writer.payload_params().nth(0).map(|p| p.pt());
+                                if let Some(pt) = pt {
+                                    let media_time = (Instant::now() - start).into();
+                                    if let Err(e) = writer.write(pt, Instant::now(), media_time, data) {
+                                        eprintln!("video write error: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ = &mut sleep => { self.rtc.handle_input(Input::Timeout(Instant::now()))?; }
                 }
             } else {
@@ -292,6 +271,19 @@ impl HostSession {
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
                     Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
                     Some(packet) = audio_rx.recv() => { self.send_audio(packet, &mut audio_clock); }
+                    Some(data) = video_rx.recv() => {
+                        if let Some(mid) = self.video_mid {
+                            if let Some(writer) = self.rtc.writer(mid) {
+                                let pt = writer.payload_params().nth(0).map(|p| p.pt());
+                                if let Some(pt) = pt {
+                                    let media_time = (Instant::now() - start).into();
+                                    if let Err(e) = writer.write(pt, Instant::now(), media_time, data) {
+                                        eprintln!("video write error: {e}");
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ = &mut sleep => { self.rtc.handle_input(Input::Timeout(Instant::now()))?; }
                 }
             }

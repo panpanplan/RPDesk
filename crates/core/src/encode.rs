@@ -11,7 +11,7 @@ pub enum EncodeError {
     OpenH264(String),
 }
 
-pub trait VideoEncoder: Send {
+pub trait VideoEncoder {
     /// 输入 RGBA 帧，输出 Annex-B H.264（含起始码）。可能返回空 Vec（编码器跳帧）。
     fn encode(&mut self, frame: &RgbaImage) -> Result<Vec<u8>, EncodeError>;
     fn force_keyframe(&mut self);
