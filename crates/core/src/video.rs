@@ -55,3 +55,48 @@ pub fn run_video_loop<C: Capture, E: VideoEncoder>(
         }
     }
 }
+
+/// MF 硬编事件循环：NeedInput 捕获→NV12→喂入，HaveOutput 取码流送 video_tx。
+/// bitrate/keyframe 共享原子同软编；NoEvent 睡 1ms 防忙等，满丢帧保实时。
+#[cfg(windows)]
+pub fn run_mf_video_loop<C: Capture>(
+    mut capture: C,
+    mut enc: crate::hwenc::MfEncoder,
+    stop: Arc<AtomicBool>,
+    bitrate: Arc<AtomicU32>,
+    keyframe: Arc<AtomicBool>,
+    video_tx: mpsc::Sender<Vec<u8>>,
+) {
+    use crate::hwenc::MfEvent;
+    let mut cur_bitrate = bitrate.load(Ordering::Relaxed);
+    let mut last_key = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        let target = bitrate.load(Ordering::Relaxed);
+        if target != cur_bitrate { enc.set_bitrate(target); cur_bitrate = target; }
+        if keyframe.swap(false, Ordering::Relaxed) || last_key.elapsed() > Duration::from_secs(2) {
+            enc.force_keyframe();
+            last_key = Instant::now();
+        }
+        match enc.next_event() {
+            Ok(MfEvent::NeedInput) => {
+                let img = match capture.capture() { Ok(i) => i, Err(_) => continue };
+                let nv12 = crate::color::rgba_to_nv12(img.as_raw(), img.width(), img.height());
+                if enc.process_input(&nv12).is_err() { break; }
+            }
+            Ok(MfEvent::HaveOutput) => {
+                if let Ok(Some(data)) = enc.process_output() {
+                    if !data.is_empty() {
+                        match video_tx.try_send(data) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {} // 丢帧保实时
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                }
+            }
+            Ok(MfEvent::NoEvent) => std::thread::sleep(Duration::from_millis(1)),
+            Ok(MfEvent::Other) => {}
+            Err(_) => break,
+        }
+    }
+}

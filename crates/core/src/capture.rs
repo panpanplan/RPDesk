@@ -15,6 +15,12 @@ pub trait Capture {
     fn capture(&mut self) -> Result<RgbaImage, CaptureError>;
 }
 
+/// trait 对象支持：视频线程用 Box<dyn Capture> 擦除 DXGI/xcap 后端类型。
+impl Capture for Box<dyn Capture> {
+    fn size(&self) -> Result<(u32, u32), CaptureError> { (**self).size() }
+    fn capture(&mut self) -> Result<RgbaImage, CaptureError> { (**self).capture() }
+}
+
 pub struct XcapCapture {
     monitor: Monitor,
 }

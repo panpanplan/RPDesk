@@ -3,8 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rd_core::capture::{primary_size, ScaledCapture, XcapCapture};
-use rd_core::encode::OpenH264Encoder;
+use rd_core::capture::primary_size;
 use rd_core::input::EnigoInjector;
 use rd_host::{lan_ips, HostSession, IceConfig};
 use rd_ice::turn::TurnConfig;
@@ -314,14 +313,45 @@ impl Manager {
                     payload: SignalPayload::Answer { sdp: answer },
                 });
                 let _ = app2.emit("host://active", SessionPayload { session: session.clone() });
-                let capture = match XcapCapture::primary() {
-                    Ok(c) => ScaledCapture::new(c, (1280, 720)),
-                    Err(_) => return,
-                };
-                let encoder = match OpenH264Encoder::new(2_000_000, 30) {
-                    Ok(e) => e,
-                    Err(_) => return,
-                };
+                // 视频线程：捕获器/编码器线程内创建（!Send 独占），BWE/关键帧经共享原子。
+                let (video_tx, video_rx) = mpsc::channel(4); // bounded 满丢帧
+                let bitrate = Arc::new(std::sync::atomic::AtomicU32::new(2_000_000));
+                let keyframe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let v_stop = stop.clone(); let v_bit = bitrate.clone(); let v_key = keyframe.clone();
+                std::thread::spawn(move || {
+                    use rd_core::capture::Capture;
+                    let target = (1920u32, 1080u32);
+                    // 捕获：DXGI 优先 xcap 兜底，Box<dyn Capture> 擦除类型，缩放 1080p
+                    let capture: Box<dyn Capture> = {
+                        #[cfg(windows)]
+                        {
+                            match rd_core::capture::DxgiCapture::primary() {
+                                Ok(c) => Box::new(rd_core::capture::ScaledCapture::new(c, target)),
+                                Err(_) => match rd_core::capture::XcapCapture::primary() {
+                                    Ok(c) => Box::new(rd_core::capture::ScaledCapture::new(c, target)),
+                                    Err(_) => return,
+                                },
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            match rd_core::capture::XcapCapture::primary() {
+                                Ok(c) => Box::new(rd_core::capture::ScaledCapture::new(c, target)),
+                                Err(_) => return,
+                            }
+                        }
+                    };
+                    // 编码器：MF 硬编优先（事件循环），openh264 软编兜底（fps 拉接口）
+                    #[cfg(windows)]
+                    if let Ok(enc) = rd_core::hwenc::MfEncoder::new(target.0, target.1, 30, v_bit.load(Ordering::Relaxed)) {
+                        rd_core::video::run_mf_video_loop(capture, enc, v_stop, v_bit, v_key, video_tx);
+                        return;
+                    }
+                    let enc = match rd_core::encode::OpenH264Encoder::new(v_bit.load(Ordering::Relaxed), 30) {
+                        Ok(e) => e, Err(_) => return,
+                    };
+                    rd_core::video::run_video_loop(capture, enc, v_stop, 30, v_bit, v_key, video_tx);
+                });
                 // 音频线程：环回捕获 → opus 编码 → 送 run loop 转发。
                 let (audio_tx, audio_rx) = mpsc::unbounded_channel();
                 let audio_fb = rd_core::audio::FrameBuffer::default();
@@ -348,7 +378,7 @@ impl Manager {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 });
-                if let Err(e) = host.run(capture, encoder, injector, stop, 30, (500_000, 4_000_000), cand_rx, audio_rx).await {
+                if let Err(e) = host.run(injector, stop, bitrate, keyframe, (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await {
                     eprintln!("host run ended: {e}");
                 }
                 let mut reg = host_reg.lock().unwrap();
