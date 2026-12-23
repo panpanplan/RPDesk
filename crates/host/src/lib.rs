@@ -142,7 +142,6 @@ impl HostSession {
                 match m.kind {
                     MediaKind::Video => session.video_mid = Some(m.mid),
                     MediaKind::Audio => session.audio_mid = Some(m.mid),
-                    _ => {}
                 }
             }
         }
@@ -203,6 +202,7 @@ impl HostSession {
         let mut media_buf = vec![0u8; 2000];
         let mut turn_buf = vec![0u8; 2000];
         let mut audio_clock: u64 = 0;
+        let mut last_keyframe = Instant::now();
 
         loop {
             if stop.load(Ordering::Relaxed) || !self.rtc.is_alive() {
@@ -214,7 +214,6 @@ impl HostSession {
                     Event::MediaAdded(m) => match m.kind {
                         MediaKind::Video => self.video_mid = Some(m.mid),
                         MediaKind::Audio => self.audio_mid = Some(m.mid),
-                        _ => {}
                     },
                     Event::KeyframeRequest(_) => encoder.force_keyframe(),
                     Event::ChannelData(d) => {
@@ -242,6 +241,11 @@ impl HostSession {
             let next_frame = last_frame + frame_interval;
             if now >= next_frame && self.rtc.is_connected() {
                 if let Some(mid) = self.video_mid {
+                    // 周期性关键帧兜底：避免首个 IDR 丢失后浏览器长时间无画面。
+                    if last_keyframe.elapsed() > Duration::from_secs(2) {
+                        encoder.force_keyframe();
+                        last_keyframe = Instant::now();
+                    }
                     let img = capture.capture().map_err(|e| HostError::Capture(e.to_string()))?;
                     let data = encoder.encode(&img).map_err(|e| HostError::Encode(e.to_string()))?;
                     if !data.is_empty() {
@@ -249,13 +253,23 @@ impl HostSession {
                             let pt = writer.payload_params().nth(0).map(|p| p.pt());
                             if let Some(pt) = pt {
                                 let media_time = (Instant::now() - start).into();
-                                writer.write(pt, Instant::now(), media_time, data)?;
+                                if let Err(e) = writer.write(pt, Instant::now(), media_time, data) {
+                                    eprintln!("video write error: {e}");
+                                }
                             }
                         }
                     }
                     last_frame = Instant::now();
                     continue;
                 }
+            }
+
+            // str0m 漏桶 pacer 每发一包即置 gate，须再喂 Timeout 才发下一包；
+            // 只在 sleep 分支喂会被常就绪的 audio_rx 饿死，故到期立即喂。
+            let now = Instant::now();
+            if now >= timeout {
+                self.rtc.handle_input(Input::Timeout(now))?;
+                continue;
             }
 
             let wait = timeout
