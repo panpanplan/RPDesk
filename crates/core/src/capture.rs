@@ -77,6 +77,105 @@ impl<C: Capture> Capture for ScaledCapture<C> {
     }
 }
 
+/// DXGI / Windows Graphics Capture 捕获后端：后台线程推帧入最新帧缓冲（丢旧保新），
+/// capture() 取最新帧。帧率显著高于 xcap GDI BitBlt（~28fps）。
+#[cfg(windows)]
+mod dxgi {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use image::RgbaImage;
+    use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
+    use windows_capture::frame::Frame;
+    use windows_capture::graphics_capture_api::InternalCaptureControl;
+    use windows_capture::monitor::Monitor;
+    use windows_capture::settings::{
+        ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    };
+
+    use super::{Capture, CaptureError};
+
+    /// 后台捕获回调：每帧转 RgbaImage 覆盖 latest（丢旧保新）。
+    struct Handler {
+        latest: Arc<Mutex<Option<RgbaImage>>>,
+    }
+
+    impl GraphicsCaptureApiHandler for Handler {
+        type Flags = Arc<Mutex<Option<RgbaImage>>>;
+        type Error = Box<dyn std::error::Error + Send + Sync>;
+
+        fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+            Ok(Self { latest: ctx.flags })
+        }
+
+        fn on_frame_arrived(
+            &mut self,
+            frame: &mut Frame,
+            _ctrl: InternalCaptureControl,
+        ) -> Result<(), Self::Error> {
+            let (w, h) = (frame.width(), frame.height());
+            let buf = frame.buffer()?;
+            // Rgba8 为 4 字节/像素；as_nopadding_buffer 去掉行尾 stride 填充
+            let mut pixels = Vec::new();
+            let pixels = buf.as_nopadding_buffer(&mut pixels);
+            let img = RgbaImage::from_raw(w, h, pixels.to_vec())
+                .ok_or("frame buffer size mismatch")?;
+            *self.latest.lock().unwrap() = Some(img);
+            Ok(())
+        }
+    }
+
+    pub struct DxgiCapture {
+        latest: Arc<Mutex<Option<RgbaImage>>>,
+        size: (u32, u32),
+        // 持有控制句柄保活捕获线程；drop 时停止捕获
+        _ctrl: CaptureControl<Handler, <Handler as GraphicsCaptureApiHandler>::Error>,
+    }
+
+    impl DxgiCapture {
+        pub fn primary() -> Result<Self, CaptureError> {
+            let mon = Monitor::primary().map_err(|e| CaptureError::Xcap(e.to_string()))?;
+            let w = mon.width().map_err(|e| CaptureError::Xcap(e.to_string()))?;
+            let h = mon.height().map_err(|e| CaptureError::Xcap(e.to_string()))?;
+            let latest = Arc::new(Mutex::new(None));
+            let settings = Settings::new(
+                mon,
+                CursorCaptureSettings::WithoutCursor,
+                DrawBorderSettings::WithoutBorder,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Default,
+                DirtyRegionSettings::Default,
+                ColorFormat::Rgba8,
+                latest.clone(),
+            );
+            // start_free_threaded 是 handler trait 的方法（2.0.1 无 Capture 结构体）
+            let ctrl = Handler::start_free_threaded(settings)
+                .map_err(|e| CaptureError::Xcap(e.to_string()))?;
+            Ok(Self { latest, size: (w, h), _ctrl: ctrl })
+        }
+    }
+
+    impl Capture for DxgiCapture {
+        fn size(&self) -> Result<(u32, u32), CaptureError> {
+            Ok(self.size)
+        }
+
+        fn capture(&mut self) -> Result<RgbaImage, CaptureError> {
+            // 无帧时等待首帧（启动失败已在 primary() 返 Err，不会走到这里）
+            loop {
+                if let Some(img) = self.latest.lock().unwrap().clone() {
+                    return Ok(img);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use dxgi::DxgiCapture;
+
 #[cfg(test)]
 mod tests {
     use super::*;
