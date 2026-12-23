@@ -45,6 +45,13 @@ pub struct MfEncoder {
 impl MfEncoder {
     /// 枚举硬件→配置→START_OF_STREAM。无硬件返 NoHardware。
     pub fn new(w: u32, h: u32, fps: u32, bitrate: u32) -> Result<Self, HwError> {
+        // fps=0 会让 process_input 时间戳除零；w/h=0 帧尺寸无效
+        if fps == 0 {
+            return Err(HwError::Mf("fps must be > 0".into()));
+        }
+        if w == 0 || h == 0 {
+            return Err(HwError::Mf("w/h must be > 0".into()));
+        }
         unsafe {
             // CoInitializeEx 返回 HRESULT（非 Result），需 .ok()?；S_FALSE（已初始化）也算成功
             CoInitializeEx(Some(std::ptr::null()), COINIT_MULTITHREADED).ok()?;
@@ -219,6 +226,15 @@ impl MfEncoder {
     pub fn set_bitrate(&self, bps: u32) {
         unsafe {
             codec_set_ui4(&self.transform, &CODECAPI_AVEncCommonMeanBitRate, bps);
+        }
+    }
+
+    /// GOP 长度（ICodecAPI CODECAPI_AVEncMPVGOPSize，VT_UI4=帧数）。
+    /// windows-0.62 无 AVEncCommonGOPSize，硬件 H.264 编码器用 AVEncMPVGOPSize
+    /// （FFmpeg mfenc/OBS QSV 同款）。硬件不支持（QI/SetValue 失败）返 false。
+    pub fn set_gop(&self, frames: u32) -> bool {
+        unsafe {
+            codec_set_ui4(&self.transform, &CODECAPI_AVEncMPVGOPSize, frames)
         }
     }
 }

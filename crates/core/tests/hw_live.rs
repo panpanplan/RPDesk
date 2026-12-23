@@ -61,11 +61,21 @@ fn mf_force_keyframe_produces_idr() {
     let mut enc = MfEncoder::new(w, h, 30, 4_000_000).expect("hw encoder");
     let rgba = vec![128u8; (w * h * 4) as usize];
     let nv12 = rgba_to_nv12(&rgba, w, h);
-    // 预热：首帧必为 IDR；异步 MFT 有管线深度，先收 12 个输出再 force
+    // 长 GOP（远超测试窗口）排除自然周期性 IDR，才能证明 force 真生效。
+    // windows-0.62 无 AVEncCommonGOPSize，硬件 H.264 用 AVEncMPVGOPSize。
+    let gop_ok = enc.set_gop(1000);
+    // 预热：首帧必为 IDR；异步 MFT 有管线深度，先收 12 个输出跳过首个 IDR
     let warm = pump_outputs(&mut enc, &nv12, 12, 15);
     assert!(has_idr(&warm), "first output should contain IDR");
+    if gop_ok {
+        // 负对照：不 force，再收 30 个输出（累计 42 << GOP 1000）应无 IDR
+        let neg = pump_outputs(&mut enc, &nv12, 30, 20);
+        assert!(!has_idr(&neg), "no IDR expected without force under GOP=1000");
+    } else {
+        eprintln!("set_gop unsupported by hardware; skip negative control, only verify force");
+    }
     enc.force_keyframe();
-    // force 后约 10+ 输出才生效，继续喂帧收 40 个输出内应出现新 IDR
-    let after = pump_outputs(&mut enc, &nv12, 40, 20);
-    assert!(has_idr(&after), "force_keyframe should produce IDR within 40 outputs");
+    // 正对照：force 后约 10+ 输出才生效（管线深度），给足 60 个输出窗口应出现新 IDR
+    let after = pump_outputs(&mut enc, &nv12, 60, 30);
+    assert!(has_idr(&after), "force_keyframe should produce IDR within 60 outputs");
 }
