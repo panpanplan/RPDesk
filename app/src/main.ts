@@ -153,3 +153,23 @@ invoke<string>("get_state").then((s) => {
   conn.textContent = s === "online" ? "在线" : s === "connecting" ? "连接中" : "离线";
   conn.classList.toggle("online", s === "online");
 });
+
+// 临时 E2E 诊断：渲染 fps / 音频电平 / 静音态
+const dbg = document.createElement("div");
+dbg.style.cssText = "position:fixed;top:0;right:0;background:#000c;color:#0f0;font:12px monospace;padding:4px;z-index:9999";
+document.body.appendChild(dbg);
+let lastFrames = 0;
+let lastT = performance.now();
+setInterval(async () => {
+  if (!pc) { dbg.textContent = "no-pc"; return; }
+  let frames = 0, level = -1, vw = video.videoWidth;
+  const stats = await pc.getStats();
+  stats.forEach((s: any) => {
+    if (s.type === "inbound-rtp" && s.kind === "video") frames = Math.max(frames, s.framesDecoded ?? 0);
+    if (s.type === "inbound-rtp" && s.kind === "audio") level = Math.max(level, s.audioLevel ?? -1);
+  });
+  const now = performance.now();
+  const fps = ((frames - lastFrames) * 1000 / (now - lastT)).toFixed(1);
+  lastFrames = frames; lastT = now;
+  dbg.textContent = `vw=${vw} fps=${fps} frames=${frames} lvl=${level.toFixed(3)} amuted=${remoteAudio?.muted}`;
+}, 1000);

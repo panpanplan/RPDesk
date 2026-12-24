@@ -794,7 +794,7 @@ pub fn run_mf_video_loop<C: Capture>(
     stop: Arc<AtomicBool>,
     bitrate: Arc<AtomicU32>,
     keyframe: Arc<AtomicBool>,
-    video_tx: mpsc::UnboundedSender<Vec<u8>>,
+    video_tx: mpsc::Sender<Vec<u8>>,
 ) {
     use crate::hwenc::MfEvent;
     let mut cur_bitrate = bitrate.load(Ordering::Relaxed);
@@ -813,7 +813,13 @@ pub fn run_mf_video_loop<C: Capture>(
             }
             Ok(MfEvent::HaveOutput) => {
                 if let Ok(data) = enc.process_output() {
-                    if !data.is_empty() && video_tx.send(data).is_err() { break; }
+                    if !data.is_empty() {
+                        match video_tx.try_send(data) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {} // 丢帧保实时
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
                 }
             }
             Ok(MfEvent::Other) => {}
@@ -834,7 +840,7 @@ impl Capture for Box<dyn Capture> {
 ```
 `app/src-tauri/src/rtc.rs` 顶部确保 `use rd_core::capture::Capture;`。start_host 的 block_on 内，host.run 之前（替换原 capture/encoder 创建）：
 ```rust
-let (video_tx, video_rx) = mpsc::unbounded_channel();
+let (video_tx, video_rx) = mpsc::channel(4); // bounded：满则丢帧保实时（Task 1 审查决策）
 let bitrate = Arc::new(std::sync::atomic::AtomicU32::new(2_000_000));
 let keyframe = Arc::new(std::sync::atomic::AtomicBool::new(false));
 let v_stop = stop.clone(); let v_bit = bitrate.clone(); let v_key = keyframe.clone();

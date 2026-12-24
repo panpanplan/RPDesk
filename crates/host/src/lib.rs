@@ -198,10 +198,24 @@ impl HostSession {
         let mut media_buf = vec![0u8; 2000];
         let mut turn_buf = vec![0u8; 2000];
         let mut audio_clock: u64 = 0;
+        let mut dbg_t = Instant::now();
+        let mut dbg_v = 0u64;
+        let mut dbg_a = 0u64;
+        let mut dbg_to = 0u64;
+        let mut dbg_bwe = 0u32;
 
         loop {
             if stop.load(Ordering::Relaxed) || !self.rtc.is_alive() {
                 break;
+            }
+            if dbg_t.elapsed() > Duration::from_secs(2) {
+                {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("E:/project/plan/remote-desktop/host_dbg.log") {
+                        let _ = writeln!(f, "[dbg] v={} a={} to={} bwe={} conn={}", dbg_v, dbg_a, dbg_to, dbg_bwe, self.rtc.is_connected());
+                    }
+                }
+                dbg_t = Instant::now(); dbg_v = 0; dbg_a = 0; dbg_to = 0;
             }
             let (timeout, events) = self.drain().await?;
             for ev in events {
@@ -225,6 +239,7 @@ impl HostSession {
                             _ => bitrate_range.1 as u64,
                         } as u32;
                         bitrate.store(bps.clamp(bitrate_range.0, bitrate_range.1), Ordering::Relaxed);
+                        dbg_bwe = bps.clamp(bitrate_range.0, bitrate_range.1);
                     }
                     Event::IceConnectionStateChange(s) => eprintln!("ice state: {s:?}"),
                     _ => {}
@@ -235,6 +250,7 @@ impl HostSession {
             // 只在 sleep 分支喂会被常就绪的 audio_rx 饿死，故到期立即喂。
             let now = Instant::now();
             if now >= timeout {
+                dbg_to += 1;
                 self.rtc.handle_input(Input::Timeout(now))?;
                 continue;
             }
@@ -250,16 +266,16 @@ impl HostSession {
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
                     Some(r) = self.transport.recv_turn(&mut turn_buf) => { self.feed(r?, &turn_buf).await?; }
                     Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
-                    Some(packet) = audio_rx.recv() => { self.send_audio(packet, &mut audio_clock); }
-                    Some(data) = video_rx.recv() => { self.send_video(data, start); }
+                    Some(packet) = audio_rx.recv() => { dbg_a += 1; self.send_audio(packet, &mut audio_clock); }
+                    Some(data) = video_rx.recv() => { dbg_v += 1; self.send_video(data, start); }
                     _ = &mut sleep => { self.rtc.handle_input(Input::Timeout(Instant::now()))?; }
                 }
             } else {
                 tokio::select! {
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
                     Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
-                    Some(packet) = audio_rx.recv() => { self.send_audio(packet, &mut audio_clock); }
-                    Some(data) = video_rx.recv() => { self.send_video(data, start); }
+                    Some(packet) = audio_rx.recv() => { dbg_a += 1; self.send_audio(packet, &mut audio_clock); }
+                    Some(data) = video_rx.recv() => { dbg_v += 1; self.send_video(data, start); }
                     _ = &mut sleep => { self.rtc.handle_input(Input::Timeout(Instant::now()))?; }
                 }
             }
