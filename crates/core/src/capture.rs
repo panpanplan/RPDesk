@@ -9,6 +9,153 @@ pub enum CaptureError {
     Xcap(String),
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DisplayInfo {
+    pub key: String,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+fn display_key(monitor: &Monitor) -> Result<String, CaptureError> {
+    #[cfg(target_os = "windows")]
+    let key = monitor.name();
+    #[cfg(not(target_os = "windows"))]
+    let key = monitor.id().map(|id| id.to_string());
+    key.map_err(|e| CaptureError::Xcap(e.to_string()))
+}
+
+fn display_error(error: impl std::fmt::Display) -> CaptureError {
+    CaptureError::Xcap(error.to_string())
+}
+
+pub fn displays() -> Result<Vec<DisplayInfo>, CaptureError> {
+    let monitors = Monitor::all().map_err(|e| CaptureError::Xcap(e.to_string()))?;
+    monitors.iter().map(|m| {
+        Ok(DisplayInfo {
+            key: display_key(m)?, name: m.friendly_name().or_else(|_| m.name()).map_err(display_error)?,
+            x: m.x().map_err(display_error)?, y: m.y().map_err(display_error)?,
+            width: m.width().map_err(display_error)?, height: m.height().map_err(display_error)?, primary: m.is_primary().map_err(display_error)?,
+        })
+    }).collect()
+}
+
+pub fn select_display(key: Option<&str>) -> Result<DisplayInfo, CaptureError> {
+    let monitors = displays()?;
+    match key {
+        Some(key) => monitors.into_iter().find(|m| m.key == key),
+        None => monitors.into_iter().find(|m| m.primary),
+    }.ok_or(CaptureError::NoMonitor)
+}
+
+/// Session-local display list and the capture thread's requested selection.
+pub struct DisplaySelection {
+    displays: Vec<DisplayInfo>,
+    state: std::sync::Mutex<SelectionState>,
+}
+
+struct SelectionState {
+    active: usize,
+    requested: usize,
+    revision: u64,
+    error: Option<String>,
+}
+
+impl DisplaySelection {
+    pub fn new(displays: Vec<DisplayInfo>, key: Option<&str>) -> Result<Self, CaptureError> {
+        let active = displays.iter().position(|d| match key {
+            Some(key) => d.key == key,
+            None => d.primary,
+        }).ok_or(CaptureError::NoMonitor)?;
+        Ok(Self { displays, state: std::sync::Mutex::new(SelectionState {
+            active, requested: active, revision: 0, error: None,
+        }) })
+    }
+
+    pub fn active(&self) -> DisplayInfo {
+        self.displays[self.state.lock().unwrap().active].clone()
+    }
+
+    pub fn request(&self, key: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(index) = self.displays.iter().position(|d| d.key == key) {
+            state.requested = index;
+            state.error = None;
+            if index == state.active { state.revision += 1; }
+        } else {
+            state.error = Some("屏幕不可用".into());
+            state.revision += 1;
+        }
+    }
+
+    pub fn snapshot(&self) -> (u64, Vec<DisplayInfo>, String, Option<String>) {
+        let state = self.state.lock().unwrap();
+        (state.revision, self.displays.clone(), self.displays[state.active].key.clone(), state.error.clone())
+    }
+
+    fn pending(&self) -> Option<usize> {
+        let state = self.state.lock().unwrap();
+        (state.active != state.requested).then_some(state.requested)
+    }
+
+    fn complete(&self, index: usize, error: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        if error.is_none() { state.active = index; }
+        if state.requested == index {
+            state.requested = state.active;
+            state.error = error;
+        }
+        state.revision += 1;
+    }
+}
+
+fn capture_display(display: &DisplayInfo) -> Result<Box<dyn Capture>, CaptureError> {
+    #[cfg(windows)]
+    if display.primary {
+        if let Ok(capture) = DxgiCapture::primary() { return Ok(Box::new(capture)); }
+    }
+    Ok(Box::new(XcapCapture::for_display(&display.key)?))
+}
+
+/// Created and used on the capture thread because platform monitor handles are not Send.
+pub struct SwitchingCapture {
+    inner: Box<dyn Capture>,
+    selection: std::sync::Arc<DisplaySelection>,
+    keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SwitchingCapture {
+    pub fn new(selection: std::sync::Arc<DisplaySelection>, keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Self, CaptureError> {
+        let inner = capture_display(&selection.active())?;
+        Ok(Self { inner, selection, keyframe })
+    }
+}
+
+impl Capture for SwitchingCapture {
+    fn size(&self) -> Result<(u32, u32), CaptureError> { self.inner.size() }
+
+    fn capture(&mut self) -> Result<RgbaImage, CaptureError> {
+        if let Some(index) = self.selection.pending() {
+            match capture_display(&self.selection.displays[index]).and_then(|mut capture| {
+                let frame = capture.capture()?;
+                Ok((capture, frame))
+            }) {
+                Ok((capture, frame)) => {
+                    self.inner = capture;
+                    self.selection.complete(index, None);
+                    self.keyframe.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(frame);
+                }
+                Err(error) => self.selection.complete(index, Some(error.to_string())),
+            }
+        }
+        self.inner.capture()
+    }
+}
+
 /// 注意：xcap 的 Monitor 含平台句柄，不是 Send——捕获器必须在使用它的线程内创建。
 pub trait Capture {
     fn size(&self) -> Result<(u32, u32), CaptureError>;
@@ -64,8 +211,13 @@ pub struct XcapCapture {
 
 impl XcapCapture {
     pub fn primary() -> Result<Self, CaptureError> {
+        let key = select_display(None)?.key;
+        Self::for_display(&key)
+    }
+
+    pub fn for_display(key: &str) -> Result<Self, CaptureError> {
         let monitors = Monitor::all().map_err(|e| CaptureError::Xcap(e.to_string()))?;
-        let monitor = monitors.into_iter().next().ok_or(CaptureError::NoMonitor)?;
+        let monitor = monitors.into_iter().find(|m| display_key(m).is_ok_and(|k| k == key)).ok_or(CaptureError::NoMonitor)?;
         Ok(Self { monitor })
     }
 }
@@ -258,6 +410,27 @@ pub use dxgi::DxgiCapture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_selection_preserves_active_on_failure() {
+        let displays = vec![
+            DisplayInfo { key: "a".into(), name: "A".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true },
+            DisplayInfo { key: "b".into(), name: "B".into(), x: -1080, y: 0, width: 1080, height: 1920, primary: false },
+        ];
+        let selection = DisplaySelection::new(displays, None).unwrap();
+        selection.request("b");
+        assert_eq!(selection.pending(), Some(1));
+        selection.complete(1, Some("capture failed".into()));
+        assert_eq!(selection.active().key, "a");
+        assert_eq!(selection.pending(), None);
+        assert!(selection.snapshot().3.is_some());
+        selection.request("b");
+        selection.complete(1, None);
+        assert_eq!(selection.active().x, -1080);
+        selection.request("missing");
+        assert_eq!(selection.active().key, "b");
+        assert!(selection.snapshot().3.is_some());
+    }
 
     #[test]
     fn quality_tracks_session_changes() {

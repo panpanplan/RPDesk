@@ -1,18 +1,39 @@
 # RPDesk
 
-基于 Rust、Tauri 和 WebRTC 的远程桌面应用。被控端采集屏幕与系统音频，主控端通过浏览器 WebRTC 播放媒体并发送输入事件。
+基于 Rust、Tauri 2 和 WebRTC 的桌面远程控制应用。被控端采集屏幕与系统音频，主控端接收画面和声音，并发送键鼠输入。项目包含桌面客户端、信令服务和连接部署配置。
 
-## 本地开发
+[使用与配置指南](docs/USAGE.md) · [公网部署指南](deploy/DEPLOY.md) · [阶段 3 计划](docs/superpowers/plans/2026-12-25-phase3.md) · [MIT 许可证](LICENSE)
 
-需要 Rust 工具链、Node.js、pnpm 和 Tauri 对应平台的构建依赖。macOS 需要授予屏幕录制和辅助功能权限。
+## 功能
 
-在仓库根目录启动信令服务。
+- 通过设备识别码和验证码建立会话，支持本机启用固定密码与无人值守。
+- 使用 WebRTC 传输 H.264 视频、Opus 音频和输入事件，支持 STUN/TURN 配置。
+- 支持画质选择、多显示器选择和经被控端授权的会话内切屏。
+- 支持手动收发文本剪贴板和主动开启的双向文本同步。文件可由主控端发送至被控端。
+- 提供本地访问记录、固定密码轮换和登录时启动设置。
+
+剪贴板、文件接收、固定密码及远程切屏需要在对应客户端主动开启。部分功能仍需 Windows 和 macOS 真机验收，详见阶段 3 计划。
+
+## 快速开始
+
+### 准备环境
+
+- Rust 稳定版工具链及 Cargo
+- Node.js、pnpm
+- Tauri 2 的平台构建依赖，以及 C/C++ 构建工具和 CMake。音频依赖可能需要系统的 Opus 开发库。
+- macOS 需授予屏幕录制和辅助功能权限。Windows 需允许桌面捕获和输入相关操作。
+
+### 启动本地信令服务
+
+在仓库根目录执行
 
 ```sh
 cargo run -p rd-server -- 127.0.0.1:8765 devices.db
 ```
 
-另开终端启动应用。
+### 启动桌面客户端
+
+另开终端执行
 
 ```sh
 cd app
@@ -20,23 +41,39 @@ pnpm install --frozen-lockfile
 pnpm tauri dev
 ```
 
-默认信令地址为 `ws://127.0.0.1:8765/ws`。使用 `RD_SERVER` 覆盖地址。双实例测试可用 `RD_DATA_DIR` 指定不同的身份目录。公网 STUN/TURN 和 TLS 配置见 [部署指南](deploy/DEPLOY.md)。
+默认信令地址为 `ws://127.0.0.1:8765/ws`。两台设备测试时，将两端信令地址改为双方可访问的服务器地址，并在被控端授权所需权限。连接步骤和同机双开方法见 [使用与配置指南](docs/USAGE.md)。
 
-## 验证
+## 项目结构
+
+| 路径 | 用途 |
+| --- | --- |
+| `app/` | Tauri 桌面应用与 TypeScript 界面 |
+| `crates/core/` | 屏幕捕获、编解码、音频和输入注入 |
+| `crates/host/` | 被控会话、媒体发送和文件接收 |
+| `crates/protocol/` | 信令、输入和扩展消息协议 |
+| `crates/ice/` | ICE 传输与 STUN/TURN 支持 |
+| `crates/server/` | 信令服务与设备数据库 |
+| `deploy/` | 容器、代理和 TURN 部署示例 |
+| `docs/` | 使用指南、设计文档和实施计划 |
+
+## 开发与验证
 
 ```sh
 cargo test --locked
 cd app
 pnpm exec tsc --noEmit
+node --test tests/*.test.mjs
 pnpm build
 ```
 
-带 `ignored` 标记的测试需要真实显示器、音频设备、GPU 或网络环境。按测试文件中的说明单独运行。
+部分测试需要真实显示器、音频设备或外部网络。带 `ignored` 标记的测试需按测试文件说明单独运行。无显示器环境运行 Rust 测试时，可用 `cargo test --locked -- --skip capture_primary_returns_nonempty_image` 跳过实屏捕获测试。
 
-## 视频路径
+本地构建桌面应用可在 `app` 目录运行 `pnpm tauri build`。Windows 优先使用 WGC 和 Media Foundation 硬件编码，失败时可回退至 xcap 和 OpenH264。实际性能取决于设备和网络。
 
-Windows 优先使用 WGC 捕获和 Media Foundation 硬件 H.264 编码，初始化失败时使用 xcap 和 OpenH264 兜底。硬编运行失败时切换软编。其他平台使用 xcap 和 OpenH264。实际帧率取决于设备与编码器，需通过双实例测试测量。
+## 安全
 
-## 安全注意
+仅在获得设备所有者授权后使用远程控制。六位验证码的现有挑战响应协议存在离线枚举风险。公网部署前应升级认证协议并进行独立安全审查，使用 WSS、限制网络访问并妥善保护 TURN 凭证。固定密码和无人值守模式会增加长期访问风险，请定期轮换密码和检查访问记录。
 
-远控端会执行已认证会话发送的输入。六位验证码的现有挑战响应协议仍存在离线枚举风险。公网部署前应完成认证协议升级和独立安全审查，并使用 WSS。
+## 许可证
+
+本项目采用 [MIT License](LICENSE)。

@@ -7,7 +7,7 @@ use rd_core::input::InputInjector;
 use rd_ice::mux::IceTransport;
 use rd_ice::stun;
 use rd_ice::turn::{TurnClient, TurnConfig};
-use rd_protocol::{InputEvent, MediaCommand, VideoQuality};
+use rd_protocol::{ClipboardCommand, InputEvent, MediaCommand, VideoQuality};
 use str0m::bwe::Bitrate;
 use str0m::change::SdpOffer;
 use str0m::media::{MediaKind, Mid};
@@ -15,6 +15,8 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+
+mod file_transfer;
 
 /// 会话异常结束时释放仍按下的键和鼠标按钮。
 struct InputGuard {
@@ -100,6 +102,10 @@ pub struct HostSession {
     transport: IceTransport,
     video_mid: Option<Mid>,
     audio_mid: Option<Mid>,
+    clipboard_receive: bool,
+    clipboard_share: bool,
+    displays: Option<Arc<rd_core::capture::DisplaySelection>>,
+    file_directory: Option<std::path::PathBuf>,
 }
 
 /// 非回环 IPv4 网卡地址。
@@ -189,7 +195,7 @@ impl HostSession {
         let offer = SdpOffer::from_sdp_string(offer_sdp)?;
         let answer = rtc.sdp_api().accept_offer(offer)?;
 
-        let mut session = Self { rtc, transport, video_mid: None, audio_mid: None };
+        let mut session = Self { rtc, transport, video_mid: None, audio_mid: None, clipboard_receive: false, clipboard_share: false, displays: None, file_directory: None };
         let (_timeout, events) = session.drain().await?;
         for ev in events {
             if let Event::MediaAdded(m) = ev {
@@ -200,6 +206,23 @@ impl HostSession {
             }
         }
         Ok((session, answer.to_sdp_string()))
+    }
+
+    /// Clipboard writes require an explicit local opt-in for each session.
+    pub fn set_clipboard_receive(&mut self, enabled: bool) {
+        self.clipboard_receive = enabled;
+    }
+
+    pub fn set_clipboard_share(&mut self, enabled: bool) {
+        self.clipboard_share = enabled;
+    }
+
+    pub fn set_display_selection(&mut self, displays: Option<Arc<rd_core::capture::DisplaySelection>>) {
+        self.displays = displays;
+    }
+
+    pub fn set_file_directory(&mut self, directory: Option<std::path::PathBuf>) {
+        self.file_directory = directory;
     }
 
     /// 注入主控 trickle 来的候选；relay 候选登记到 mux 用于发送路由。
@@ -252,6 +275,47 @@ impl HostSession {
         mut video_rx: mpsc::Receiver<Vec<u8>>,
     ) -> Result<(), HostError> {
         let mut input = InputGuard { injector, keys: Default::default(), buttons: Vec::new() };
+        let (clipboard_reply_tx, mut clipboard_reply_rx) = mpsc::channel::<ClipboardCommand>(4);
+        let clipboard_tx = if self.clipboard_receive {
+            let (tx, mut rx) = mpsc::channel::<(String, Option<u32>)>(1);
+            let replies = clipboard_reply_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                while let Some((text, request_id)) = rx.blocking_recv() {
+                    let result = rd_core::clipboard::write_text(text);
+                    if let Err(error) = &result {
+                        eprintln!("clipboard write failed: {error}");
+                    }
+                    if let Some(request_id) = request_id {
+                        let reply = ClipboardCommand::ClipboardWriteResult { request_id, error: result.err() };
+                        if replies.blocking_send(reply).is_err() { break; }
+                    }
+                }
+            });
+            Some(tx)
+        } else { None };
+        let clipboard_read_tx = if self.clipboard_share {
+            let (tx, mut rx) = mpsc::channel::<u32>(1);
+            let replies = clipboard_reply_tx.clone();
+            let can_write = self.clipboard_receive;
+            tokio::task::spawn_blocking(move || {
+                while let Some(request_id) = rx.blocking_recv() {
+                    let reply = match rd_core::clipboard::read_optional_text() {
+                        Ok(text) => ClipboardCommand::ClipboardResponse { request_id, text: text.unwrap_or_default(), can_write },
+                        Err(message) => ClipboardCommand::ClipboardError { request_id, message },
+                    };
+                    if replies.blocking_send(reply).is_err() { break; }
+                }
+            });
+            Some(tx)
+        } else { None };
+        let mut last_clipboard = None::<Instant>;
+        let mut last_clipboard_read = None::<Instant>;
+        let mut display_revision = None;
+        let (file_reply_tx, mut file_reply_rx) = mpsc::channel::<rd_protocol::file_transfer::FileReply>(4);
+        let mut file_reply_tx = Some(file_reply_tx);
+        let mut file_channel = None;
+        let mut input_channel = None;
+        let mut file_tx: Option<mpsc::Sender<(bool, Vec<u8>)>> = None;
         let start = Instant::now();
         let mut media_buf = vec![0u8; 2000];
         let mut turn_buf = vec![0u8; 2000];
@@ -269,7 +333,41 @@ impl HostSession {
                         MediaKind::Audio => self.audio_mid = Some(m.mid),
                     },
                     Event::KeyframeRequest(_) => { keyframe.store(true, Ordering::Relaxed); }
-                    Event::ChannelData(d) => {
+                    Event::ChannelOpen(id, label) if label == "input" && input_channel.is_none() => {
+                        input_channel = Some(id);
+                        display_revision = None;
+                    }
+                    Event::ChannelClose(id) if input_channel == Some(id) => { input_channel = None; }
+                    Event::ChannelOpen(id, label) if label == "files" && file_reply_tx.is_some() => {
+                        file_channel = Some(id);
+                        let (tx, mut rx) = mpsc::channel::<(bool, Vec<u8>)>(4);
+                        file_tx = Some(tx);
+                        let replies = file_reply_tx.take().unwrap();
+                        let directory = self.file_directory.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let mut receiver = file_transfer::Receiver::new(directory);
+                            while let Some((binary, data)) = rx.blocking_recv() {
+                                let reply = receiver.receive(binary, &data);
+                                if replies.blocking_send(reply).is_err() { break; }
+                            }
+                        });
+                    }
+                    Event::ChannelClose(id) if file_channel == Some(id) => {
+                        file_channel = None;
+                        file_tx = None;
+                    }
+                    Event::ChannelData(d) if file_channel == Some(d.id) => {
+                        let limit = if d.binary { rd_protocol::file_transfer::FILE_CHUNK_BYTES } else { 4096 };
+                        if d.data.len() > limit || file_tx.as_ref().is_none_or(|tx| tx.try_send((d.binary, d.data)).is_err()) {
+                            if let Some(mut channel) = self.rtc.channel(d.id) {
+                                let reply = rd_protocol::file_transfer::FileReply::Error { message: "传输队列已满或请求过大".into() };
+                                let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
+                            }
+                            file_tx = None;
+                            file_channel = None;
+                        }
+                    }
+                    Event::ChannelData(d) if input_channel == Some(d.id) && !d.binary => {
                         if let Ok(ev) = serde_json::from_slice::<InputEvent>(&d.data) {
                             input.apply(&ev);
                         } else if let Ok(MediaCommand::Quality { quality: q }) = serde_json::from_slice(&d.data) {
@@ -280,6 +378,42 @@ impl HostSession {
                             };
                             quality.store(value, Ordering::Relaxed);
                             keyframe.store(true, Ordering::Relaxed);
+                        } else if d.data.len() <= 64 * 1024 {
+                            if d.data.len() <= 4096 {
+                                if let (Some(displays), Ok(rd_protocol::DisplayMessage::SelectDisplay { key })) =
+                                    (&self.displays, serde_json::from_slice(&d.data))
+                                {
+                                    displays.request(&key);
+                                    continue;
+                                }
+                            }
+                            if let Ok(ClipboardCommand::RequestClipboard { request_id }) = serde_json::from_slice(&d.data) {
+                                let now = Instant::now();
+                                if last_clipboard_read.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+                                    && clipboard_read_tx.as_ref().is_some_and(|tx| tx.try_send(request_id).is_ok())
+                                { last_clipboard_read = Some(now); }
+                            } else if let Ok(ClipboardCommand::SetClipboard { request_id, text }) = serde_json::from_slice(&d.data) {
+                                let now = Instant::now();
+                                let accepted = rd_protocol::valid_clipboard_text(&text)
+                                    && last_clipboard.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+                                    && clipboard_tx.as_ref().is_some_and(|tx| tx.try_send((text, Some(request_id))).is_ok());
+                                if accepted {
+                                    last_clipboard = Some(now);
+                                } else {
+                                    let _ = clipboard_reply_tx.try_send(ClipboardCommand::ClipboardWriteResult {
+                                        request_id, error: Some("剪贴板写入未获允许或队列繁忙".into()),
+                                    });
+                                }
+                            } else if let (Some(tx), Ok(ClipboardCommand::ClipboardText { text })) =
+                                (&clipboard_tx, serde_json::from_slice::<ClipboardCommand>(&d.data)) {
+                                let now = Instant::now();
+                                if rd_protocol::valid_clipboard_text(&text)
+                                    && last_clipboard.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1))
+                                    && tx.try_send((text, None)).is_ok()
+                                {
+                                    last_clipboard = Some(now);
+                                }
+                            }
                         }
                     }
                     Event::EgressBitrateEstimate(kind) => {
@@ -293,6 +427,22 @@ impl HostSession {
                     }
                     Event::IceConnectionStateChange(s) => eprintln!("ice state: {s:?}"),
                     _ => {}
+                }
+            }
+
+            if let (Some(id), Some(displays)) = (input_channel, &self.displays) {
+                let (revision, choices, selected, error) = displays.snapshot();
+                if display_revision != Some(revision) {
+                    let message = rd_protocol::DisplayMessage::DisplayState {
+                        displays: choices.into_iter().map(|d| rd_protocol::DisplayChoice {
+                            key: d.key, name: d.name, width: d.width, height: d.height, primary: d.primary,
+                        }).collect(), selected, error,
+                    };
+                    if let Some(mut channel) = self.rtc.channel(id) {
+                        if channel.write(false, &serde_json::to_vec(&message).unwrap_or_default()).is_ok() {
+                            display_revision = Some(revision);
+                        }
+                    }
                 }
             }
 
@@ -312,6 +462,16 @@ impl HostSession {
 
             if self.transport.has_turn() {
                 tokio::select! {
+                    Some(reply) = clipboard_reply_rx.recv() => {
+                        if let Some(mut channel) = input_channel.and_then(|id| self.rtc.channel(id)) {
+                            let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
+                        }
+                    }
+                    Some(reply) = file_reply_rx.recv() => {
+                        if let Some(mut channel) = file_channel.and_then(|id| self.rtc.channel(id)) {
+                            let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
+                        }
+                    }
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
                     Some(r) = self.transport.recv_turn(&mut turn_buf) => { self.feed(r?, &turn_buf).await?; }
                     Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
@@ -321,6 +481,16 @@ impl HostSession {
                 }
             } else {
                 tokio::select! {
+                    Some(reply) = clipboard_reply_rx.recv() => {
+                        if let Some(mut channel) = input_channel.and_then(|id| self.rtc.channel(id)) {
+                            let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
+                        }
+                    }
+                    Some(reply) = file_reply_rx.recv() => {
+                        if let Some(mut channel) = file_channel.and_then(|id| self.rtc.channel(id)) {
+                            let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
+                        }
+                    }
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
                     Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
                     Some(packet) = audio_rx.recv() => { self.send_audio(packet, &mut audio_clock); }

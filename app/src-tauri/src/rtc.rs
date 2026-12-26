@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rd_core::capture::primary_size;
+use rd_core::capture::{displays, DisplaySelection};
 use rd_core::input::EnigoInjector;
 use rd_host::{lan_ips, HostSession, IceConfig};
 use rd_ice::turn::TurnConfig;
@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 struct HostPending {
     nonce: String,
     created: Instant,
+    peer: Option<String>,
 }
 
 #[derive(Default)]
@@ -28,6 +29,10 @@ struct HostReg {
 struct Inner {
     my_id: Option<String>,
     code: String,
+    fixed_access: Option<String>,
+    fixed_access_error: bool,
+    fixed_account: Option<String>,
+    audit_path: Option<std::path::PathBuf>,
     state: String,
     ice_cfg: IceConfig,
     host_pending: HashMap<String, HostPending>,
@@ -105,6 +110,10 @@ impl Manager {
             inner: Arc::new(Mutex::new(Inner {
                 my_id: None,
                 code: gen_code(),
+                fixed_access: None,
+                fixed_access_error: false,
+                fixed_account: None,
+                audit_path: None,
                 state: "offline".into(),
                 ice_cfg: ice_cfg_from_env(),
                 host_pending: HashMap::new(),
@@ -128,7 +137,75 @@ impl Manager {
         self.inner.lock().unwrap().my_id.clone()
     }
     pub fn code(&self) -> String {
-        self.inner.lock().unwrap().code.clone()
+        let inner = self.inner.lock().unwrap();
+        if inner.fixed_access_error { "凭据库不可用".into() }
+        else if inner.fixed_access.is_some() { "固定密码模式".into() } else { inner.code.clone() }
+    }
+
+    pub fn load_fixed_access(&self, directory: &std::path::Path) {
+        use sha2::{Digest, Sha256};
+        let account = hex::encode(Sha256::digest(directory.to_string_lossy().as_bytes()));
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.fixed_account = Some(account.clone());
+            inner.audit_path = Some(directory.join("access.jsonl"));
+        }
+        match crate::fixed_access::load(&account) {
+            Ok(secret) => self.inner.lock().unwrap().fixed_access = secret,
+            Err(error) => {
+                self.inner.lock().unwrap().fixed_access_error = true;
+                eprintln!("固定密码加载失败，已禁止远程认证: {error}");
+            }
+        }
+    }
+
+    pub fn fixed_access(&self) -> Option<String> { self.inner.lock().unwrap().fixed_access.clone() }
+
+    pub fn fixed_access_status(&self) -> (bool, bool) {
+        let inner = self.inner.lock().unwrap();
+        (inner.fixed_access.is_some(), inner.fixed_access_error)
+    }
+
+    pub fn set_fixed_access(&self, enabled: bool) -> Result<(), String> {
+        let account = self.inner.lock().unwrap().fixed_account.clone().ok_or("凭据库尚未初始化")?;
+        let secret = if enabled {
+            if let Some(secret) = self.fixed_access() { Some(secret) } else {
+                let secret = uuid::Uuid::new_v4().simple().to_string();
+                crate::fixed_access::save(&account, &secret)?;
+                Some(secret)
+            }
+        } else {
+            crate::fixed_access::remove(&account)?;
+            None
+        };
+        let mut inner = self.inner.lock().unwrap();
+        inner.fixed_access = secret;
+        inner.fixed_access_error = false;
+        inner.host_pending.clear();
+        inner.host_authorized.clear();
+        inner.code = gen_code();
+        let active = inner.active_host.clone();
+        drop(inner);
+        if let Some(session) = active { self.disconnect(&session); }
+        Ok(())
+    }
+
+    pub fn rotate_fixed_access(&self) -> Result<(), String> {
+        let account = {
+            let inner = self.inner.lock().unwrap();
+            if inner.fixed_access.is_none() { return Err("固定密码未启用".into()); }
+            inner.fixed_account.clone().ok_or("凭据库尚未初始化")?
+        };
+        let secret = uuid::Uuid::new_v4().simple().to_string();
+        crate::fixed_access::save(&account, &secret)?;
+        let mut inner = self.inner.lock().unwrap();
+        inner.fixed_access = Some(secret);
+        inner.host_pending.clear();
+        inner.host_authorized.clear();
+        let active = inner.active_host.clone();
+        drop(inner);
+        if let Some(session) = active { self.disconnect(&session); }
+        Ok(())
     }
     pub fn state(&self) -> String {
         self.inner.lock().unwrap().state.clone()
@@ -171,6 +248,7 @@ impl Manager {
     }
 
     pub fn refresh_code(&self, app: &AppHandle) -> String {
+        if self.fixed_access_status() != (false, false) { return self.code(); }
         let code = gen_code();
         let mut inner = self.inner.lock().unwrap();
         inner.code = code.clone();
@@ -243,10 +321,9 @@ impl Manager {
                     });
                     return;
                 }
-                inner.host_pending.insert(session.clone(), HostPending { nonce: nonce.clone(), created: Instant::now() });
+                inner.host_pending.insert(session.clone(), HostPending { nonce: nonce.clone(), created: Instant::now(), peer: Some(from) });
                 drop(inner);
                 let _ = app.emit("host://incoming", SessionPayload { session: session.clone() });
-                let _ = from;
                 self.send(ClientMessage::Relay {
                     session: session.clone(),
                     message: Box::new(ServerMessage::Challenge { session, nonce }),
@@ -298,21 +375,32 @@ impl Manager {
             inner.auth_fails = 0;
             inner.auth_window = Instant::now();
         }
+        let password = inner.fixed_access.as_deref().unwrap_or(&inner.code);
         let ok = match inner.host_pending.get(&session) {
             Some(p) => p.created.elapsed() < Duration::from_secs(60)
-                && auth_response(&inner.code, &p.nonce) == response,
+                && {
+                    use subtle::ConstantTimeEq;
+                    let expected = auth_response(password, &p.nonce);
+                    bool::from(expected.as_bytes().ct_eq(response.as_bytes()))
+                },
             None => false,
         };
         if !ok {
             inner.auth_fails += 1;
         }
         let locked = inner.auth_fails >= 5;
-        inner.host_pending.remove(&session);
-        let ok = ok && !locked && inner.active_host.is_none();
+        let peer = inner.host_pending.remove(&session).and_then(|p| p.peer);
+        let ok = ok && !locked && !inner.fixed_access_error && inner.active_host.is_none();
         if ok {
             inner.host_authorized.insert(session.clone(), Instant::now());
         }
+        let audit_path = inner.audit_path.clone();
         drop(inner);
+        if let (Some(path), Some(peer)) = (audit_path, peer) {
+            if let Err(error) = crate::audit::record(&path, &peer, ok) {
+                eprintln!("访问记录写入失败: {error}");
+            }
+        }
         let reason = if locked {
             Some("too_many_attempts".to_string())
         } else if !ok {
@@ -336,14 +424,18 @@ impl Manager {
                 return;
             }
         }
-        let screen = match primary_size() {
-            Ok(s) => s,
-            Err(_) => {
+        let selected = crate::settings::selected_display(app);
+        let display = match displays().and_then(|list| DisplaySelection::new(list, selected.as_deref())) {
+            Ok(display) => display,
+            Err(error) => {
+                eprintln!("selected display unavailable: {error}");
                 self.inner.lock().unwrap().active_host = None;
+                let _ = self.out_tx.send(ClientMessage::CloseSession { session });
                 return;
             }
         };
-        let injector = match EnigoInjector::new(screen) {
+        let display = Arc::new(display);
+        let injector = match EnigoInjector::with_displays(display.clone()) {
             Ok(i) => Arc::new(Mutex::new(i)),
             Err(_) => {
                 self.inner.lock().unwrap().active_host = None;
@@ -383,7 +475,7 @@ impl Manager {
                     inner.lock().unwrap().active_host = None;
                     return;
                 }
-                let (host, answer) = match HostSession::accept(&sdp, &ips, &ice_cfg, on_cand).await {
+                let (mut host, answer) = match HostSession::accept(&sdp, &ips, &ice_cfg, on_cand).await {
                     Ok(x) => x,
                     Err(e) => {
                         eprintln!("host accept failed: {e}");
@@ -395,6 +487,14 @@ impl Manager {
                         return;
                     }
                 };
+                host.set_clipboard_receive(crate::settings::clipboard_receive(&app2));
+                host.set_clipboard_share(crate::settings::clipboard_share(&app2));
+                if crate::settings::remote_display_switch(&app2) {
+                    host.set_display_selection(Some(display.clone()));
+                }
+                if crate::settings::file_receive_enabled(&app2) {
+                    host.set_file_directory(crate::settings::file_receive_directory(&app2).ok());
+                }
                 let _ = out_tx.send(ClientMessage::Signal {
                     session: session.clone(),
                     payload: SignalPayload::Answer { sdp: answer },
@@ -408,27 +508,13 @@ impl Manager {
                 let v_quality = quality.clone();
                 let v_stop = stop.clone(); let v_bit = bitrate.clone(); let v_key = keyframe.clone();
                 std::thread::spawn(move || {
-                    use rd_core::capture::Capture;
                     #[cfg(windows)]
                     let target = (1920u32, 1080u32);
-                    // 捕获：DXGI 优先 xcap 兜底，Box<dyn Capture> 擦除类型，缩放 1080p
-                    let capture: Box<dyn Capture> = {
-                        #[cfg(windows)]
-                        {
-                            match rd_core::capture::DxgiCapture::primary() {
-                                Ok(c) => Box::new(c),
-                                Err(_) => match rd_core::capture::XcapCapture::primary() {
-                                    Ok(c) => Box::new(c),
-                                    Err(_) => return,
-                                },
-                            }
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            match rd_core::capture::XcapCapture::primary() {
-                                Ok(c) => Box::new(c),
-                                Err(_) => return,
-                            }
+                    let capture = match rd_core::capture::SwitchingCapture::new(display, v_key.clone()) {
+                        Ok(capture) => capture,
+                        Err(error) => {
+                            eprintln!("capture initialization failed: {error}");
+                            return;
                         }
                     };
                     let capture = rd_core::capture::QualityCapture::new(capture, v_quality.clone());
@@ -490,7 +576,9 @@ impl Manager {
                 let mut inner = inner.lock().unwrap();
                 inner.active_host = None;
                 inner.code = gen_code();
-                let _ = app2.emit("host://code", CodePayload { code: inner.code.clone() });
+                let display_code = if inner.fixed_access_error { "凭据库不可用".into() }
+                    else if inner.fixed_access.is_some() { "固定密码模式".into() } else { inner.code.clone() };
+                let _ = app2.emit("host://code", CodePayload { code: display_code });
                 let _ = app2.emit("host://ended", SessionPayload { session });
             });
         });
@@ -508,7 +596,7 @@ mod tests {
         let nonce = gen_nonce();
         manager.inner.lock().unwrap().host_pending.insert(
             "session".into(),
-            HostPending { nonce: nonce.clone(), created: Instant::now() },
+            HostPending { peer: None, nonce: nonce.clone(), created: Instant::now() },
         );
         assert!(!manager.inner.lock().unwrap().claim_host("session"));
         manager.handle_auth("session".into(), auth_response(&manager.code(), &nonce));
@@ -525,9 +613,43 @@ mod tests {
         let manager = Manager::new(tx);
         manager.inner.lock().unwrap().host_pending.insert(
             "session".into(),
-            HostPending { nonce: gen_nonce(), created: Instant::now() },
+            HostPending { peer: None, nonce: gen_nonce(), created: Instant::now() },
         );
         manager.handle_auth("session".into(), "wrong".into());
+        assert!(!manager.inner.lock().unwrap().claim_host("session"));
+    }
+
+    #[test]
+    fn fixed_access_rejects_temporary_code_and_requires_available_credentials() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let manager = Manager::new(tx);
+        let nonce = gen_nonce();
+        let secret = uuid::Uuid::new_v4().simple().to_string();
+        let temporary = {
+            let mut inner = manager.inner.lock().unwrap();
+            inner.fixed_access = Some(secret.clone());
+            inner.host_pending.insert("temporary".into(), HostPending { peer: None, nonce: nonce.clone(), created: Instant::now() });
+            inner.code.clone()
+        };
+        manager.handle_auth("temporary".into(), auth_response(&temporary, &nonce));
+        assert!(!manager.inner.lock().unwrap().claim_host("temporary"));
+        manager.inner.lock().unwrap().host_pending.insert("fixed".into(), HostPending { peer: None, nonce: nonce.clone(), created: Instant::now() });
+        manager.handle_auth("fixed".into(), auth_response(&secret, &nonce));
+        assert!(manager.inner.lock().unwrap().claim_host("fixed"));
+    }
+
+    #[test]
+    fn credential_store_error_blocks_authentication() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let manager = Manager::new(tx);
+        let nonce = gen_nonce();
+        let code = {
+            let mut inner = manager.inner.lock().unwrap();
+            inner.fixed_access_error = true;
+            inner.host_pending.insert("session".into(), HostPending { peer: None, nonce: nonce.clone(), created: Instant::now() });
+            inner.code.clone()
+        };
+        manager.handle_auth("session".into(), auth_response(&code, &nonce));
         assert!(!manager.inner.lock().unwrap().claim_host("session"));
     }
 }

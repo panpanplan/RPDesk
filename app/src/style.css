@@ -109,10 +109,11 @@ input:focus, select:focus { border-color: var(--blue); }
 .app-footer { justify-content: space-between; padding: 13px clamp(22px, 4.5vw, 64px); border-top: 1px solid var(--line); color: #7989a0; font-size: 11px; }
 .app-footer span:first-child { display: flex; align-items: center; gap: 6px; }
 .app-footer .icon { width: 14px; height: 14px; }
-dialog { width: min(440px, calc(100% - 32px)); background: white; color: var(--text); border: 1px solid var(--line); border-radius: 17px; padding: 23px; box-shadow: 0 18px 60px #172c5040; }
+dialog { width: min(440px, calc(100% - 32px)); max-height: calc(100vh - 32px); overflow: auto; background: white; color: var(--text); border: 1px solid var(--line); border-radius: 17px; padding: 23px; box-shadow: 0 18px 60px #172c5040; }
 dialog::backdrop { background: #14243d66; }
 .dialog-header { justify-content: space-between; margin-bottom: 18px; }
 .settings-fields { display: flex; flex-direction: column; gap: 8px; }
+.access-log { max-height: 180px; overflow: auto; padding-left: 20px; font-size: 12px; color: #53647d; }
 .settings-save { gap: 9px; flex-wrap: wrap; }
 .toast { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); background: #20314b; color: white; padding: 9px 16px; border-radius: 9px; font-size: 13px; box-shadow: 0 5px 20px #1b2b4933; z-index: 5; pointer-events: none; opacity: 0; transition: opacity .15s; }
 .toast.visible { opacity: 1; }

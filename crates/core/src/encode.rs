@@ -23,6 +23,7 @@ pub struct OpenH264Encoder {
     yuv: YUVBuffer,
     dims: (u32, u32),
     fps: u32,
+    bitrate: u32,
 }
 
 impl OpenH264Encoder {
@@ -41,6 +42,7 @@ impl OpenH264Encoder {
             yuv: YUVBuffer::new(2, 2),
             dims: (0, 0),
             fps,
+            bitrate: bitrate_bps,
         })
     }
 }
@@ -56,6 +58,9 @@ impl VideoEncoder for OpenH264Encoder {
             frame.clone()
         };
         if self.dims != (w, h) {
+            if self.dims != (0, 0) {
+                *self = Self::new(self.bitrate, self.fps)?;
+            }
             self.yuv = YUVBuffer::new(w as usize, h as usize);
             self.dims = (w, h);
         }
@@ -76,6 +81,7 @@ impl VideoEncoder for OpenH264Encoder {
         // openh264 安全 API 无动态 set_bitrate：重建编码器应用新码率（首帧刷新为 IDR）。
         if let Ok(enc) = OpenH264Encoder::new(bps, self.fps) {
             self.encoder = enc.encoder;
+            self.bitrate = bps;
         }
     }
 }
@@ -132,6 +138,16 @@ mod tests {
         let odd = RgbaImage::from_fn(65, 65, |_, _| Rgba([10, 20, 30, 255]));
         let bs = enc.encode(&odd).unwrap();
         assert!(!bs.is_empty());
+    }
+
+    #[test]
+    fn changing_dimensions_emits_new_parameter_sets() {
+        let mut enc = OpenH264Encoder::new(1_000_000, 30).unwrap();
+        enc.encode(&test_frame(0)).unwrap();
+        let frame = RgbaImage::from_pixel(128, 96, Rgba([10, 20, 30, 255]));
+        let data = enc.encode(&frame).unwrap();
+        let types: Vec<u8> = nal_units(&data).map(|n| n[3] & 0x1f).collect();
+        assert!(types.contains(&7) && types.contains(&8) && types.contains(&5));
     }
 
     #[test]

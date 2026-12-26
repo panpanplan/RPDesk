@@ -85,8 +85,8 @@
                 <form id="connect-form">
                   <label for="target">远程识别码</label>
                   <input id="target" placeholder="输入 9 位识别码" inputmode="numeric" autocomplete="off" maxlength="11" />
-                  <label for="remotecode">验证码</label>
-                  <input id="remotecode" placeholder="输入 6 位验证码" inputmode="numeric" autocomplete="off" maxlength="6" type="password" />
+                  <label for="remotecode">验证码或固定密码</label>
+                  <input id="remotecode" placeholder="6 位验证码或 32 位固定密码" autocomplete="off" maxlength="32" type="password" />
                   <button id="connect" class="primary-button" type="submit">连接桌面 <svg class="icon"><use href="#i-connect"/></svg></button>
                 </form>
                 <div id="viewerstatus" class="feedback" role="status" aria-live="polite"></div>
@@ -108,6 +108,14 @@
             <div class="toolbar">
               <label>画质 <select id="session-quality"><option value="smooth">流畅</option><option value="balanced">均衡</option><option value="high">高清</option></select></label>
               <button id="mute" class="secondary-button">静音</button>
+              <button id="send-clipboard" class="secondary-button">发送剪贴板文本</button>
+              <button id="get-clipboard" class="secondary-button">获取远程剪贴板</button>
+              <label><input id="sync-clipboard" type="checkbox" /> 自动同步文本</label>
+              <label id="session-display-label" hidden>屏幕 <select id="session-display"></select></label>
+              <button id="send-file" class="secondary-button">发送文件</button>
+              <input id="file-picker" type="file" hidden />
+              <button id="cancel-file" class="secondary-button" hidden>取消传输</button>
+              <span id="file-progress" role="status"></span>
               <button id="release-input" class="secondary-button">释放输入</button>
               <button id="disconnect" class="danger-button">断开连接</button>
             </div>
@@ -126,6 +134,23 @@
         <div class="settings-save"><button id="save-server" class="secondary-button">保存地址</button><span id="server-status" class="feedback" role="status"></span></div>
         <label for="default-quality">默认画质</label>
         <select id="default-quality"><option value="smooth">流畅 · 720p / 15fps</option><option value="balanced">均衡 · 1080p / 30fps</option><option value="high">高清 · 原生 / 30fps</option></select>
+        <label><input id="clipboard-receive" type="checkbox" /> 允许远程覆盖本机剪贴板文本</label>
+        <label><input id="clipboard-share" type="checkbox" /> 允许远程获取本机剪贴板文本</label>
+        <span id="clipboard-status" class="feedback" role="status">下次会话生效，仅支持 8 KiB 以内文本。</span>
+        <label><input id="file-receive" type="checkbox" /> 允许远程发送文件</label>
+        <span id="file-status" class="feedback" role="status"></span>
+        <label><input id="autostart" type="checkbox" /> 登录系统时启动 RPDesk</label>
+        <span id="autostart-status" class="feedback" role="status"></span>
+        <label for="display-select">被控屏幕</label>
+        <label><input id="remote-display-switch" type="checkbox" /> 允许主控端在会话中切换屏幕</label>
+        <select id="display-select"><option value="">主屏幕</option></select>
+        <div class="settings-save"><button id="save-display" class="secondary-button">保存屏幕</button><span id="display-status" class="feedback" role="status">下次会话生效。</span></div>
+        <label><input id="fixed-access" type="checkbox" /> 启用固定密码和无人值守</label>
+        <div class="settings-save"><button id="copy-fixed" class="secondary-button" disabled>复制固定密码</button><button id="rotate-fixed" class="secondary-button" disabled>重新生成密码</button></div>
+        <div id="rotate-confirm" class="settings-save" hidden><span>旧密码将失效，当前被控会话将断开。</span><button id="confirm-rotate" class="danger-button">确认生成</button><button id="cancel-rotate" class="secondary-button">取消</button></div>
+        <span id="fixed-status" class="feedback" role="status">启用后生成随机密码，替代一次性验证码。</span>
+        <div class="settings-save"><button id="show-access-log" class="secondary-button">查看访问记录</button></div>
+        <ul id="access-log" class="access-log" hidden></ul>
       </div>
     </dialog>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
