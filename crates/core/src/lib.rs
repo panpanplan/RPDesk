@@ -5,5 +5,6 @@ pub mod keymap;
 pub mod audio;
 pub mod video;
 pub mod color;
+pub mod clipboard;
 #[cfg(windows)]
 pub mod hwenc;

@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./style.css";
+import { sendFile } from "./file-transfer";
+import { hasLocalChange, shouldApplyRemote } from "./clipboard-sync";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const conn = $<HTMLSpanElement>("conn");
@@ -61,11 +63,11 @@ async function copyCredential(value: string) {
 }
 $("copy-id").addEventListener("click", () => void copyCredential(myid.textContent ?? ""));
 $("copy-code").addEventListener("click", () => void copyCredential(code.textContent ?? ""));
-$("open-settings").addEventListener("click", () => settingsDialog.showModal());
+$("open-settings").addEventListener("click", () => { settingsDialog.showModal(); void loadDisplays(); });
 $("close-settings").addEventListener("click", () => settingsDialog.close());
 settingsDialog.addEventListener("click", (e) => { if (e.target === settingsDialog) settingsDialog.close(); });
 target.addEventListener("input", () => { target.value = formatId(target.value); });
-remotecode.addEventListener("input", () => { remotecode.value = remotecode.value.replace(/\D/g, "").slice(0, 6); });
+remotecode.addEventListener("input", () => { remotecode.value = remotecode.value.toLowerCase().replace(/[^0-9a-f]/g, "").slice(0, 32); });
 
 type Peer = { id: string; last: number; favorite: boolean };
 const historyKey = "rpdesk.connectionHistory";
@@ -141,6 +143,8 @@ renderHistory();
 
 let pc: RTCPeerConnection | null = null;
 let dc: RTCDataChannel | null = null;
+let fileChannel: RTCDataChannel | null = null;
+let fileAbort: AbortController | null = null;
 let currentSession: string | null = null;
 let remoteAudio: HTMLAudioElement | null = null;
 let audioMuted = false;
@@ -159,6 +163,383 @@ function sendQuality() {
   if (dc?.readyState === "open") dc.send(JSON.stringify({ type: "quality", quality: sessionQuality.value }));
 }
 sessionQuality.addEventListener("change", sendQuality);
+const clipboardReceive = $<HTMLInputElement>("clipboard-receive");
+const clipboardStatus = $<HTMLElement>("clipboard-status");
+const sessionDisplayLabel = $<HTMLElement>("session-display-label");
+const sessionDisplay = $<HTMLSelectElement>("session-display");
+const getClipboard = $<HTMLButtonElement>("get-clipboard");
+const syncClipboard = $<HTMLInputElement>("sync-clipboard");
+let clipboardRequest: { id: number; sync: boolean } | null = null;
+let clipboardWrite: { id: number; text: string } | null = null;
+let clipboardRequestId = 0;
+let syncGeneration = 0;
+let syncBaseline: string | null = null;
+let syncBusy = false;
+let syncReady = false;
+let syncValidated = false;
+let clipboardTimer: ReturnType<typeof setTimeout> | undefined;
+let clipboardWriteTimer: ReturnType<typeof setTimeout> | undefined;
+let displayTimer: ReturnType<typeof setTimeout> | undefined;
+
+function setupSessionFlag(id: string, getCommand: string, saveCommand: string) {
+  const checkbox = $<HTMLInputElement>(id);
+  checkbox.disabled = true;
+  invoke<boolean>(getCommand).then(enabled => { checkbox.checked = enabled; })
+    .catch(error => { clipboardStatus.textContent = String(error); })
+    .finally(() => { checkbox.disabled = false; });
+  checkbox.addEventListener("change", async () => {
+    const enabled = checkbox.checked;
+    checkbox.disabled = true;
+    try {
+      await invoke(saveCommand, { enabled });
+      clipboardStatus.textContent = "已保存，下次会话生效。";
+    } catch (error) {
+      checkbox.checked = !enabled;
+      clipboardStatus.textContent = String(error);
+    } finally { checkbox.disabled = false; }
+  });
+}
+setupSessionFlag("clipboard-share", "get_clipboard_share", "save_clipboard_share");
+setupSessionFlag("remote-display-switch", "get_remote_display_switch", "save_remote_display_switch");
+
+function finishClipboardRequest() {
+  clipboardRequest = null;
+  clearTimeout(clipboardTimer);
+  getClipboard.disabled = false;
+}
+function stopClipboardSync() {
+  syncGeneration++;
+  syncReady = false;
+  syncValidated = false;
+  clipboardWrite = null;
+  clearTimeout(clipboardWriteTimer);
+  syncClipboard.checked = false;
+  if (clipboardRequest?.sync) finishClipboardRequest();
+}
+function requestClipboard(sync: boolean) {
+  if (dc?.readyState !== "open" || clipboardRequest) return;
+  clipboardRequestId = (clipboardRequestId + 1) >>> 0;
+  clipboardRequest = { id: clipboardRequestId, sync };
+  getClipboard.disabled = true;
+  dc.send(JSON.stringify({ type: "request_clipboard", request_id: clipboardRequestId }));
+  clipboardTimer = setTimeout(() => {
+    finishClipboardRequest();
+    if (sync) stopClipboardSync();
+    toast("获取超时，请确认被控端已允许共享剪贴板。");
+  }, 5000);
+}
+getClipboard.addEventListener("click", () => {
+  if (syncClipboard.checked) stopClipboardSync();
+  requestClipboard(false);
+});
+async function readLocalClipboard(): Promise<string | null> {
+  return invoke<string | null>("read_optional_clipboard_text");
+}
+syncClipboard.addEventListener("change", async () => {
+  if (!syncClipboard.checked) { stopClipboardSync(); return; }
+  if (dc?.readyState !== "open") { stopClipboardSync(); return; }
+  const generation = ++syncGeneration;
+  syncReady = false;
+  syncValidated = false;
+  try {
+    const baseline = await readLocalClipboard();
+    if (generation !== syncGeneration) return;
+    syncBaseline = baseline;
+    syncReady = true;
+    toast("自动同步已开启，首次同步优先使用远程文本。请确认被控端允许收发剪贴板。");
+  } catch (error) {
+    if (generation === syncGeneration) stopClipboardSync();
+    toast(String(error));
+  }
+});
+setInterval(async () => {
+  const channel = dc;
+  const generation = syncGeneration;
+  if (!syncClipboard.checked || !syncReady || syncBusy || clipboardRequest || clipboardWrite || channel?.readyState !== "open") return;
+  if (!syncValidated) { requestClipboard(true); return; }
+  syncBusy = true;
+  try {
+    const local = await readLocalClipboard();
+    if (generation !== syncGeneration || channel !== dc || !syncClipboard.checked) return;
+    if (hasLocalChange(local, syncBaseline)) {
+      clipboardRequestId = (clipboardRequestId + 1) >>> 0;
+      clipboardWrite = { id: clipboardRequestId, text: local };
+      channel.send(JSON.stringify({ type: "set_clipboard", request_id: clipboardRequestId, text: local }));
+      clipboardWriteTimer = setTimeout(() => {
+        stopClipboardSync();
+        toast("远程剪贴板写入超时，自动同步已停止。");
+      }, 5000);
+    } else {
+      requestClipboard(true);
+    }
+  } catch (error) {
+    if (generation === syncGeneration) stopClipboardSync();
+    toast(String(error));
+  } finally { syncBusy = false; }
+}, 2500);
+
+async function applyClipboardResponse(text: string, sync: boolean, channel: RTCDataChannel) {
+  const generation = syncGeneration;
+  if (sync) {
+    const local = await readLocalClipboard();
+    if (generation !== syncGeneration || channel !== dc || !syncClipboard.checked) return;
+    // Preserve local edits made while the remote request was in flight.
+    if (!shouldApplyRemote(local, syncBaseline, text)) return;
+  }
+  await invoke("write_clipboard_text", { text });
+  if (sync && generation === syncGeneration) syncBaseline = text;
+  if (!sync) toast("远程文本已写入本机剪贴板。");
+}
+sessionDisplay.addEventListener("change", () => {
+  if (dc?.readyState !== "open") return;
+  sessionDisplay.disabled = true;
+  dc.send(JSON.stringify({ type: "select_display", key: sessionDisplay.value }));
+  displayTimer = setTimeout(() => {
+    sessionDisplay.disabled = false;
+    toast("切换屏幕超时。");
+  }, 5000);
+});
+
+function handleHostMessage(channel: RTCDataChannel, data: unknown) {
+  if (channel !== dc || typeof data !== "string" || data.length > 65536) return;
+  let message: any;
+  try { message = JSON.parse(data); } catch { return; }
+  if (!message || typeof message !== "object") return;
+  if (message.type === "display_state" && Array.isArray(message.displays)
+      && typeof message.selected === "string") {
+    clearTimeout(displayTimer);
+    sessionDisplay.replaceChildren();
+    for (const d of message.displays) {
+      if (typeof d?.key !== "string" || typeof d.name !== "string") continue;
+      sessionDisplay.add(new Option(`${d.name} · ${d.width}×${d.height}${d.primary ? " · 主屏" : ""}`, d.key));
+    }
+    sessionDisplay.value = message.selected;
+    sessionDisplay.disabled = false;
+    sessionDisplayLabel.hidden = sessionDisplay.options.length === 0;
+    if (typeof message.error === "string" && message.error) toast(message.error);
+  } else if (clipboardWrite && message.type === "clipboard_write_result" && message.request_id === clipboardWrite.id) {
+    const text = clipboardWrite.text;
+    clipboardWrite = null;
+    clearTimeout(clipboardWriteTimer);
+    if (message.error) {
+      stopClipboardSync();
+      toast(String(message.error));
+    } else { syncBaseline = text; }
+  } else if (clipboardRequest && message.request_id === clipboardRequest.id
+      && message.type === "clipboard_response" && typeof message.text === "string") {
+    const sync = clipboardRequest.sync;
+    finishClipboardRequest();
+    if (sync) {
+      if (message.can_write !== true) {
+        stopClipboardSync();
+        toast("自动同步需要被控端同时允许获取和覆盖剪贴板。");
+        return;
+      }
+      syncValidated = true;
+      if (!message.text) {
+        syncBaseline = null;
+        return;
+      }
+    } else if (!message.text) {
+      toast("远程剪贴板没有文本。");
+      return;
+    }
+    applyClipboardResponse(message.text, sync, channel).catch(error => {
+      if (sync) stopClipboardSync();
+      toast(String(error));
+    });
+  } else if (clipboardRequest && message.request_id === clipboardRequest.id && message.type === "clipboard_error") {
+    const sync = clipboardRequest.sync;
+    finishClipboardRequest();
+    if (sync) stopClipboardSync();
+    toast(String(message.message ?? "获取失败"));
+  }
+}
+const fileReceive = $<HTMLInputElement>("file-receive");
+const fileStatus = $<HTMLElement>("file-status");
+const fixedAccess = $<HTMLInputElement>("fixed-access");
+const fixedStatus = $<HTMLElement>("fixed-status");
+const copyFixed = $<HTMLButtonElement>("copy-fixed");
+const rotateFixed = $<HTMLButtonElement>("rotate-fixed");
+const rotateConfirm = $<HTMLElement>("rotate-confirm");
+function fixedMode(enabled: boolean, unavailable: boolean) {
+  fixedAccess.checked = enabled || unavailable;
+  copyFixed.disabled = !enabled || unavailable;
+  rotateFixed.disabled = !enabled || unavailable;
+  rotateConfirm.hidden = true;
+  $<HTMLButtonElement>("copy-code").disabled = enabled || unavailable;
+  $<HTMLButtonElement>("refresh").disabled = enabled || unavailable;
+  if (unavailable) fixedStatus.textContent = "系统凭据库不可用，远程认证已暂停。请检查凭据库或关闭固定密码。";
+}
+fixedAccess.disabled = true;
+invoke<[boolean, boolean]>("get_fixed_access").then(([enabled, unavailable]) => {
+  fixedMode(enabled, unavailable);
+  fixedAccess.disabled = false;
+}).catch(error => { fixedStatus.textContent = String(error); });
+fixedAccess.addEventListener("change", async () => {
+  const enabled = fixedAccess.checked;
+  fixedAccess.disabled = true;
+  try {
+    await invoke("set_fixed_access", { enabled });
+    fixedMode(enabled, false);
+    fixedStatus.textContent = enabled ? "已启用，复制密码并安全交给可信连接方。" : "已关闭固定密码，恢复一次性验证码。";
+  } catch (error) {
+    const [active, unavailable] = await invoke<[boolean, boolean]>("get_fixed_access");
+    fixedMode(active, unavailable);
+    fixedStatus.textContent = String(error);
+  } finally { fixedAccess.disabled = false; }
+});
+copyFixed.addEventListener("click", async () => {
+  try { await invoke("copy_fixed_secret" ); toast("固定密码已复制到剪贴板"); }
+  catch (error) { toast(String(error)); }
+});
+rotateFixed.addEventListener("click", () => { rotateConfirm.hidden = false; });
+$("cancel-rotate").addEventListener("click", () => { rotateConfirm.hidden = true; });
+$("confirm-rotate").addEventListener("click", async () => {
+  rotateConfirm.hidden = true;
+  rotateFixed.disabled = true;
+  try {
+    await invoke("rotate_fixed_access");
+    fixedStatus.textContent = "密码已重新生成，旧密码已失效。";
+  } catch (error) { fixedStatus.textContent = String(error); }
+  finally { rotateFixed.disabled = !fixedAccess.checked; }
+});
+const accessLog = $<HTMLUListElement>("access-log");
+$("show-access-log").addEventListener("click", async () => {
+  accessLog.hidden = false;
+  accessLog.replaceChildren();
+  try {
+    const entries = await invoke<{ timestamp: number; peer: string; outcome: string }[]>("get_access_log");
+    for (const entry of entries) {
+      const item = document.createElement("li");
+      item.textContent = `${new Date(entry.timestamp * 1000).toLocaleString()} · ${entry.peer} · ${entry.outcome === "authorized" ? "已授权" : "已拒绝"}`;
+      accessLog.appendChild(item);
+    }
+    if (!entries.length) accessLog.textContent = "暂无访问记录";
+  } catch (error) { accessLog.textContent = String(error); }
+});
+type DisplayInfo = { key: string; name: string; width: number; height: number; primary: boolean };
+const displaySelect = $<HTMLSelectElement>("display-select");
+const displayStatus = $<HTMLElement>("display-status");
+const saveDisplay = $<HTMLButtonElement>("save-display");
+async function loadDisplays() {
+  saveDisplay.disabled = true;
+  try {
+    const [displays, selected] = await invoke<[DisplayInfo[], string | null]>("get_displays");
+    displaySelect.replaceChildren(new Option("主屏幕", ""));
+    for (const display of displays) {
+      displaySelect.add(new Option(`${display.name} · ${display.width}×${display.height}${display.primary ? " · 主屏" : ""}`, display.key));
+    }
+    if (selected && !displays.some(display => display.key === selected)) {
+      const missing = new Option("已保存的屏幕不可用", selected);
+      missing.disabled = true;
+      displaySelect.add(missing);
+      displayStatus.textContent = "已保存的屏幕不可用，请重新选择。";
+    } else { displayStatus.textContent = "下次会话生效。"; }
+    displaySelect.value = selected ?? "";
+    saveDisplay.disabled = false;
+  } catch (error) { displayStatus.textContent = String(error); }
+}
+saveDisplay.addEventListener("click", async () => {
+  try {
+    await invoke("save_display", { key: displaySelect.value });
+    displayStatus.textContent = "已保存，下次会话生效。";
+  } catch (error) { displayStatus.textContent = String(error); }
+});
+const autostart = $<HTMLInputElement>("autostart");
+const autostartStatus = $<HTMLElement>("autostart-status");
+autostart.disabled = true;
+invoke<boolean>("get_autostart").then(enabled => {
+  autostart.checked = enabled;
+  autostart.disabled = false;
+}).catch(error => { autostartStatus.textContent = String(error); });
+autostart.addEventListener("change", async () => {
+  const requested = autostart.checked;
+  autostart.disabled = true;
+  try {
+    autostart.checked = await invoke<boolean>("set_autostart", { enabled: requested });
+    autostartStatus.textContent = autostart.checked ? "已启用开机自启" : "已关闭开机自启";
+  } catch (error) {
+    autostart.checked = !requested;
+    autostartStatus.textContent = String(error);
+  } finally { autostart.disabled = false; }
+});
+fileReceive.disabled = true;
+invoke<[boolean, string]>("get_file_receive").then(([enabled, directory]) => {
+  fileReceive.checked = enabled;
+  fileReceive.disabled = false;
+  fileStatus.textContent = `下次会话生效。接收目录 ${directory}`;
+}).catch(error => { fileStatus.textContent = String(error); });
+fileReceive.addEventListener("change", async () => {
+  const enabled = fileReceive.checked;
+  fileReceive.disabled = true;
+  try {
+    await invoke("save_file_receive", { enabled });
+    fileStatus.textContent += " · 已保存";
+  } catch (error) {
+    fileReceive.checked = !enabled;
+    fileStatus.textContent = String(error);
+  } finally { fileReceive.disabled = false; }
+});
+const filePicker = $<HTMLInputElement>("file-picker");
+const sendFileButton = $<HTMLButtonElement>("send-file");
+const cancelFileButton = $<HTMLButtonElement>("cancel-file");
+const fileProgress = $<HTMLElement>("file-progress");
+sendFileButton.disabled = true;
+sendFileButton.addEventListener("click", () => filePicker.click());
+cancelFileButton.addEventListener("click", () => fileAbort?.abort());
+filePicker.addEventListener("change", async () => {
+  const file = filePicker.files?.[0];
+  filePicker.value = "";
+  const channel = fileChannel;
+  if (!file || channel?.readyState !== "open" || fileAbort) return;
+  const controller = new AbortController();
+  fileAbort = controller;
+  sendFileButton.disabled = true;
+  cancelFileButton.hidden = false;
+  fileProgress.textContent = "正在校验文件";
+  try {
+    await sendFile(channel, file, controller.signal, (received, total) => {
+      fileProgress.textContent = `已发送 ${Math.round(received / total * 100)}%`;
+    });
+    toast("文件传输完成");
+  } catch (error) { toast(String(error)); }
+  finally {
+    if (fileAbort === controller) {
+      fileAbort = null;
+      cancelFileButton.hidden = true;
+      fileProgress.textContent = "";
+      sendFileButton.disabled = fileChannel?.readyState !== "open";
+    }
+  }
+});
+clipboardReceive.disabled = true;
+invoke<boolean>("get_clipboard_receive").then((enabled) => {
+  clipboardReceive.checked = enabled;
+  clipboardReceive.disabled = false;
+}).catch((error) => { clipboardStatus.textContent = String(error); });
+clipboardReceive.addEventListener("change", async () => {
+  const enabled = clipboardReceive.checked;
+  clipboardReceive.disabled = true;
+  try {
+    await invoke("save_clipboard_receive", { enabled });
+    clipboardStatus.textContent = "已保存，下次会话生效，仅支持 8 KiB 以内文本。";
+  } catch (error) {
+    clipboardReceive.checked = !enabled;
+    clipboardStatus.textContent = String(error);
+  } finally { clipboardReceive.disabled = false; }
+});
+$("send-clipboard").addEventListener("click", async () => {
+  if (syncClipboard.checked) stopClipboardSync();
+  const channel = dc;
+  if (channel?.readyState !== "open") return;
+  try {
+    const text = await invoke<string>("read_clipboard_text");
+    if (channel !== dc || channel.readyState !== "open") return;
+    channel.send(JSON.stringify({ type: "clipboard_text", text }));
+    toast("剪贴板文本已发送，需被控端允许接收");
+  } catch (error) { toast(String(error)); }
+});
 
 async function checkPermissions() {
   try {
@@ -207,6 +588,14 @@ async function startViewer(session: string) {
   pc.addTransceiver("video", { direction: "recvonly" });
   pc.addTransceiver("audio", { direction: "recvonly" });
   dc = pc.createDataChannel("input");
+  const inputChannel = dc;
+  dc.onmessage = event => handleHostMessage(inputChannel, event.data);
+  const files = pc.createDataChannel("files");
+  fileChannel = files;
+  files.onopen = () => { if (fileChannel === files) sendFileButton.disabled = false; };
+  files.onclose = () => {
+    if (fileChannel === files) { sendFileButton.disabled = true; fileAbort?.abort(); }
+  };
   sessionQuality.value = defaultQuality.value;
   dc.onopen = () => {
     finishRequest();
@@ -262,6 +651,15 @@ async function flushCandidates() {
 
 function teardown() {
   releaseInput();
+  stopClipboardSync();
+  finishClipboardRequest();
+  clearTimeout(displayTimer);
+  sessionDisplayLabel.hidden = true;
+  sessionDisplay.disabled = false;
+  sessionDisplay.replaceChildren();
+  fileAbort?.abort();
+  fileChannel = null;
+  sendFileButton.disabled = true;
   pc?.close(); pc = null; dc = null;
   video.srcObject = null;
   if (remoteAudio) { remoteAudio.srcObject = null; remoteAudio = null; }
@@ -309,7 +707,9 @@ $("connect-form").addEventListener("submit", async (event) => {
   if (pendingTarget) return;
   const t = target.value.replace(/\D/g, "");
   const c = remotecode.value.trim();
-  if (t.length !== 9 || c.length !== 6) { feedback("请输入 9 位识别码和 6 位验证码", true); return; }
+  if (t.length !== 9 || !(/^[0-9]{6}$/.test(c) || /^[0-9a-f]{32}$/.test(c))) {
+    feedback("请输入 9 位识别码和 6 位验证码或 32 位固定密码", true); return;
+  }
   pendingTarget = t;
   connectButton.disabled = target.disabled = remotecode.disabled = true;
   feedback("正在请求连接…");

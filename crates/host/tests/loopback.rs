@@ -174,3 +174,123 @@ async fn loopback_media_and_input() {
     assert!(recorded.events.iter().any(|e| matches!(e, InputEvent::MouseMove { .. })));
     assert!(recorded.events.iter().any(|e| matches!(e, InputEvent::Key { code, .. } if code == "KeyA")));
 }
+
+#[tokio::test]
+async fn loopback_file_transfer() {
+    use rd_protocol::file_transfer::{FileReply, FileRequest};
+    use sha2::{Digest, Sha256};
+
+    let directory = std::env::temp_dir().join(format!("rpdesk-loopback-{}", uuid::Uuid::new_v4()));
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut viewer = Rtc::new(Instant::now());
+    viewer.add_local_candidate(Candidate::host(socket.local_addr().unwrap(), "udp").unwrap());
+    let mut changes = viewer.sdp_api();
+    let cid = changes.add_channel("files".into());
+    let (offer, pending) = changes.apply().unwrap();
+    let (mut host, answer) = HostSession::accept(
+        &offer.to_sdp_string(), &["127.0.0.1".parse().unwrap()], &rd_host::IceConfig::default(), |_| {},
+    ).await.unwrap();
+    host.set_file_directory(Some(directory.clone()));
+    viewer.sdp_api().accept_answer(pending, SdpAnswer::from_sdp_string(&answer).unwrap()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let host_stop = stop.clone();
+    let (_cand_tx, cand_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_video_tx, video_rx) = tokio::sync::mpsc::channel(1);
+    let host_task = tokio::spawn(async move {
+        host.run(Arc::new(Mutex::new(RecordingInjector::default())), host_stop,
+            Arc::new(std::sync::atomic::AtomicU32::new(1_000_000)),
+            Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await
+    });
+    let completed = tokio::task::spawn_blocking(move || {
+        let data = b"file transfer test";
+        let start = FileRequest::Start { name: "test.txt".into(), size: data.len() as u64,
+            sha256: hex::encode(Sha256::digest(data)) };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut buf = vec![0; 2000];
+        while Instant::now() < deadline {
+            for event in drive(&mut viewer, &socket, &mut buf) {
+                match event {
+                    Event::ChannelOpen(id, _) if id == cid => {
+                        assert!(viewer.channel(cid).unwrap().write(false, &serde_json::to_vec(&start).unwrap()).unwrap());
+                    }
+                    Event::ChannelData(message) if message.id == cid => {
+                        match serde_json::from_slice::<FileReply>(&message.data).unwrap() {
+                            FileReply::Ack { received: 0 } => { assert!(viewer.channel(cid).unwrap().write(true, data).unwrap()); }
+                            FileReply::Ack { received } if received == data.len() as u64 => {
+                                assert!(viewer.channel(cid).unwrap().write(false, &serde_json::to_vec(&FileRequest::Finish).unwrap()).unwrap());
+                            }
+                            FileReply::Complete => return true,
+                            FileReply::Error { message } => panic!("transfer failed: {message}"),
+                            _ => panic!("unexpected reply"),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }).await.unwrap();
+    stop.store(true, Ordering::Relaxed);
+    host_task.await.unwrap().unwrap();
+    assert!(completed, "file transfer timed out");
+    assert_eq!(std::fs::read(directory.join("test.txt")).unwrap(), b"file transfer test");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn loopback_display_selection_rejects_unknown_display() {
+    use rd_core::capture::{DisplayInfo, DisplaySelection};
+    use rd_protocol::DisplayMessage;
+
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut viewer = Rtc::new(Instant::now());
+    viewer.add_local_candidate(Candidate::host(socket.local_addr().unwrap(), "udp").unwrap());
+    let mut changes = viewer.sdp_api();
+    let cid = changes.add_channel("input".into());
+    let (offer, pending) = changes.apply().unwrap();
+    let (mut host, answer) = HostSession::accept(
+        &offer.to_sdp_string(), &["127.0.0.1".parse().unwrap()], &rd_host::IceConfig::default(), |_| {},
+    ).await.unwrap();
+    let selection = Arc::new(DisplaySelection::new(vec![DisplayInfo {
+        key: "primary".into(), name: "Primary".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true,
+    }], None).unwrap());
+    host.set_display_selection(Some(selection.clone()));
+    viewer.sdp_api().accept_answer(pending, SdpAnswer::from_sdp_string(&answer).unwrap()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let host_stop = stop.clone();
+    let (_cand_tx, cand_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_video_tx, video_rx) = tokio::sync::mpsc::channel(1);
+    let host_task = tokio::spawn(async move {
+        host.run(Arc::new(Mutex::new(RecordingInjector::default())), host_stop,
+            Arc::new(std::sync::atomic::AtomicU32::new(1_000_000)),
+            Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await
+    });
+    let completed = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut buf = vec![0; 2000];
+        while Instant::now() < deadline {
+            for event in drive(&mut viewer, &socket, &mut buf) {
+                if let Event::ChannelData(message) = event {
+                    if message.id != cid { continue; }
+                    if let Ok(DisplayMessage::DisplayState { selected, error, .. }) =
+                        serde_json::from_slice(&message.data)
+                    {
+                        assert_eq!(selected, "primary");
+                        if error.is_some() { return true; }
+                        let request = DisplayMessage::SelectDisplay { key: "missing".into() };
+                        assert!(viewer.channel(cid).unwrap().write(false, &serde_json::to_vec(&request).unwrap()).unwrap());
+                    }
+                }
+            }
+        }
+        false
+    }).await.unwrap();
+    stop.store(true, Ordering::Relaxed);
+    host_task.await.unwrap().unwrap();
+    assert!(completed, "display state exchange timed out");
+    assert_eq!(selection.active().key, "primary");
+}

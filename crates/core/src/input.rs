@@ -1,4 +1,6 @@
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+#[cfg(not(windows))]
+use enigo::Coordinate;
 use rd_protocol::{map_to_screen, InputEvent, MouseButton};
 
 #[derive(Debug, thiserror::Error)]
@@ -30,12 +32,38 @@ fn to_direction(pressed: bool) -> Direction {
 pub struct EnigoInjector {
     enigo: Enigo,
     screen: (u32, u32),
+    origin: (i32, i32),
+    displays: Option<std::sync::Arc<crate::capture::DisplaySelection>>,
+}
+
+fn display_point(x: f64, y: f64, screen: (u32, u32), origin: (i32, i32)) -> (i32, i32) {
+    let (px, py) = map_to_screen(x, y, screen.0, screen.1);
+    (origin.0.saturating_add(px), origin.1.saturating_add(py))
+}
+
+#[cfg(windows)]
+fn move_to_desktop_point(x: i32, y: i32) -> Result<(), InputError> {
+    #[link(name = "user32")]
+    extern "system" { fn SetCursorPos(x: i32, y: i32) -> i32; }
+    // SetCursorPos uses virtual desktop coordinates, including negative origins.
+    if unsafe { SetCursorPos(x, y) } == 0 { Err(InputError::Inject("SetCursorPos failed".into())) } else { Ok(()) }
 }
 
 impl EnigoInjector {
     pub fn new(screen: (u32, u32)) -> Result<Self, InputError> {
+        Self::with_origin(screen, (0, 0))
+    }
+
+    pub fn with_origin(screen: (u32, u32), origin: (i32, i32)) -> Result<Self, InputError> {
         let enigo = Enigo::new(&Settings::default()).map_err(|e| InputError::Init(e.to_string()))?;
-        Ok(Self { enigo, screen })
+        Ok(Self { enigo, screen, origin, displays: None })
+    }
+
+    pub fn with_displays(displays: std::sync::Arc<crate::capture::DisplaySelection>) -> Result<Self, InputError> {
+        let display = displays.active();
+        let mut injector = Self::with_origin((display.width, display.height), (display.x, display.y))?;
+        injector.displays = Some(displays);
+        Ok(injector)
     }
 
     fn platform_keycode(&self, code: &str) -> Option<u32> {
@@ -51,8 +79,18 @@ impl InputInjector for EnigoInjector {
         let inject = |r: enigo::InputResult<()>| r.map_err(|e| InputError::Inject(e.to_string()));
         match event {
             InputEvent::MouseMove { x, y } => {
-                let (px, py) = map_to_screen(*x, *y, self.screen.0, self.screen.1);
-                inject(self.enigo.move_mouse(px, py, Coordinate::Abs))
+                let (screen, origin) = match &self.displays {
+                    Some(displays) => {
+                        let d = displays.active();
+                        ((d.width, d.height), (d.x, d.y))
+                    }
+                    None => (self.screen, self.origin),
+                };
+                let (px, py) = display_point(*x, *y, screen, origin);
+                #[cfg(windows)]
+                { move_to_desktop_point(px, py) }
+                #[cfg(not(windows))]
+                { inject(self.enigo.move_mouse(px, py, Coordinate::Abs)) }
             }
             InputEvent::MouseButton { button, pressed } => {
                 inject(self.enigo.button(to_button(*button), to_direction(*pressed)))
@@ -90,6 +128,13 @@ impl InputInjector for RecordingInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_secondary_display_with_negative_origin() {
+        assert_eq!(display_point(0.0, 0.0, (1920, 1080), (-1920, 0)), (-1920, 0));
+        assert_eq!(display_point(1.0, 1.0, (1920, 1080), (-1920, 0)), (-1, 1079));
+        assert_eq!(display_point(0.5, 0.5, (1080, 1920), (0, -1920)), (540, -960));
+    }
 
     #[test]
     fn recording_injector_records_events() {

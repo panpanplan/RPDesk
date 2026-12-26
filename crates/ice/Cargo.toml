@@ -2,6 +2,7 @@
 name = "rd-ice"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt"] }

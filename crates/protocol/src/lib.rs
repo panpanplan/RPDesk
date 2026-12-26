@@ -1,6 +1,23 @@
 use serde::{Deserialize, Serialize};
 
 pub mod signaling;
+pub mod file_transfer;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplayChoice {
+    pub key: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DisplayMessage {
+    SelectDisplay { key: String },
+    DisplayState { displays: Vec<DisplayChoice>, selected: String, error: Option<String> },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,6 +31,24 @@ pub enum VideoQuality {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MediaCommand {
     Quality { quality: VideoQuality },
+}
+
+/// Text clipboard messages sent over the authenticated session channel.
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClipboardCommand {
+    ClipboardText { text: String },
+    RequestClipboard { request_id: u32 },
+    ClipboardResponse { request_id: u32, text: String, can_write: bool },
+    ClipboardError { request_id: u32, message: String },
+    SetClipboard { request_id: u32, text: String },
+    ClipboardWriteResult { request_id: u32, error: Option<String> },
+}
+
+pub fn valid_clipboard_text(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES && !text.contains('\0')
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +83,17 @@ pub fn map_to_screen(x: f64, y: f64, w: u32, h: u32) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_text_is_bounded_by_utf8_bytes() {
+        assert!(valid_clipboard_text("你好"));
+        assert!(!valid_clipboard_text(""));
+        assert!(!valid_clipboard_text("a\0b"));
+        assert!(!valid_clipboard_text(&"你".repeat(MAX_CLIPBOARD_TEXT_BYTES / 3 + 1)));
+        assert!(valid_clipboard_text(&"a".repeat(MAX_CLIPBOARD_TEXT_BYTES)));
+        let command: ClipboardCommand = serde_json::from_str(r#"{"type":"clipboard_text","text":"hello"}"#).unwrap();
+        assert!(matches!(command, ClipboardCommand::ClipboardText { text } if text == "hello"));
+    }
 
     #[test]
     fn input_event_json_roundtrip() {
