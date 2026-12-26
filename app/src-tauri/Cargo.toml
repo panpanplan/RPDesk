@@ -11,7 +11,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rd-protocol = { workspace = true }
@@ -19,7 +19,8 @@ rd-core = { workspace = true }
 rd-host = { workspace = true }
 rd-ice = { workspace = true }
 tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = "0.30"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 futures-util = "0.3"
 sha2 = { workspace = true }
 hex = { workspace = true }

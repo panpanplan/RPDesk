@@ -97,7 +97,10 @@ pub async fn run(
                                     }
                                 }
                                 Some(Ok(Message::Close(_))) | None => break,
-                                Some(Err(_)) => break,
+                                Some(Err(error)) => {
+                                    eprintln!("信令 WebSocket 读取失败: {error}");
+                                    break;
+                                }
                                 _ => {}
                             }
                         }
@@ -114,10 +117,35 @@ pub async fn run(
                     }
                 }
             }
-            Err(_) => {}
+            Err(error) => {
+                eprintln!("信令连接失败，将重试: {error}");
+            }
         }
+        manager.signaling_lost();
+        while out_rx.try_recv().is_ok() {}
         manager.set_state(&app, "offline");
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(15));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Set RD_TEST_WSS_URL to a reachable WSS signaling endpoint.
+    #[tokio::test]
+    #[ignore = "requires a live WSS signaling endpoint"]
+    async fn live_wss_handshake() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let url = std::env::var("RD_TEST_WSS_URL").expect("set RD_TEST_WSS_URL");
+        assert!(url.starts_with("wss://"));
+        let (mut socket, response) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio_tungstenite::connect_async(url),
+        )
+        .await
+        .expect("WSS handshake timed out")
+        .expect("WSS handshake failed");
+        assert_eq!(response.status().as_u16(), 101);
+        let _ = socket.close(None).await;
     }
 }

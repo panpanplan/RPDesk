@@ -1,0 +1,10 @@
+https://43.173.111.52:18444 {
+    bind 127.0.0.1
+    tls {
+        issuer acme https://acme-v02.api.letsencrypt.org/directory {
+            profile shortlived
+            disable_tlsalpn_challenge
+        }
+    }
+    respond 404
+}

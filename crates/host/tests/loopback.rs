@@ -86,6 +86,7 @@ async fn loopback_media_and_input() {
         .add_local_candidate(Candidate::host(viewer_socket.local_addr().unwrap(), "udp").unwrap());
     let mut changes = viewer.sdp_api();
     let _video_mid = changes.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let _audio_mid = changes.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
     let input_cid = changes.add_channel("input".to_string());
     let (offer, pending) = changes.apply().unwrap();
 
@@ -103,15 +104,23 @@ async fn loopback_media_and_input() {
         .accept_answer(pending, SdpAnswer::from_sdp_string(&answer_sdp).unwrap())
         .unwrap();
 
-    // 3. 被控端 tokio 任务跑真实管线
+    // 3. 被控端：软编视频线程喂 video_tx，tokio 任务跑 run loop
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let injector = Arc::new(Mutex::new(RecordingInjector::default()));
     let inj2 = injector.clone();
     let (_cand_tx, cand_rx) = tokio::sync::mpsc::unbounded_channel();
-    let host_task = tokio::spawn(async move {
+    let (_audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (video_tx, video_rx) = tokio::sync::mpsc::channel(4); // bounded：满则丢帧保实时
+    let bitrate = Arc::new(std::sync::atomic::AtomicU32::new(1_000_000));
+    let keyframe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bit2 = bitrate.clone(); let key2 = keyframe.clone(); let stop3 = stop.clone();
+    std::thread::spawn(move || {
         let encoder = OpenH264Encoder::new(1_000_000, 30).unwrap();
-        host.run(MockCapture { n: 0 }, encoder, inj2, stop2, 30, (500_000, 4_000_000), cand_rx).await
+        rd_core::video::run_video_loop(MockCapture { n: 0 }, encoder, stop3, 30, bit2, key2, video_tx, Arc::new(std::sync::atomic::AtomicU32::new(1)));
+    });
+    let host_task = tokio::spawn(async move {
+        host.run(inj2, stop2, bitrate, keyframe, Arc::new(std::sync::atomic::AtomicU32::new(1)), (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await
     });
 
     // 4. 主控端阻塞驱动循环（std socket）放 spawn_blocking

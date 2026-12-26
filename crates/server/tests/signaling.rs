@@ -69,15 +69,20 @@ async fn full_signaling_flow() {
         ServerMessage::Auth { session: s, response } => { assert_eq!(s, session); assert_eq!(response, "r"); }
         m => panic!("{m:?}"),
     }
+    send(&mut host, ClientMessage::Relay {
+        session: session.clone(),
+        message: Box::new(ServerMessage::AuthResult { session: session.clone(), ok: true, reason: None }),
+    }).await;
+    assert!(matches!(recv(&mut viewer).await, ServerMessage::AuthResult { ok: true, .. }));
 
     // SDP 双向
-    send(&mut host, ClientMessage::Signal { session: session.clone(), payload: SignalPayload::Offer { sdp: "x".into() } }).await;
-    match recv(&mut viewer).await {
+    send(&mut viewer, ClientMessage::Signal { session: session.clone(), payload: SignalPayload::Offer { sdp: "x".into() } }).await;
+    match recv(&mut host).await {
         ServerMessage::Signal { session: s, payload: SignalPayload::Offer { sdp } } => { assert_eq!(s, session); assert_eq!(sdp, "x"); }
         m => panic!("{m:?}"),
     }
-    send(&mut viewer, ClientMessage::Signal { session: session.clone(), payload: SignalPayload::Answer { sdp: "y".into() } }).await;
-    match recv(&mut host).await {
+    send(&mut host, ClientMessage::Signal { session: session.clone(), payload: SignalPayload::Answer { sdp: "y".into() } }).await;
+    match recv(&mut viewer).await {
         ServerMessage::Signal { payload: SignalPayload::Answer { sdp }, .. } => assert_eq!(sdp, "y"),
         m => panic!("{m:?}"),
     }
