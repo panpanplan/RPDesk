@@ -71,6 +71,14 @@ impl Hub {
         }
     }
 
+    pub fn account_action(
+        &self, session: Option<i64>, current: &str,
+        action: rd_protocol::signaling::AccountAction,
+    ) -> (Option<i64>, Result<rd_protocol::signaling::AccountData, String>) {
+        let online = self.online.lock().unwrap().keys().cloned().collect();
+        crate::account::execute(&self.db, session, current, &online, action)
+    }
+
     /// 注册上线。id=None 分配新 ID；Some 则校验 secret。返回设备 ID。
     pub fn register(&self, id: Option<String>, secret_hash: &str, tx: Tx) -> Result<String, HubError> {
         let id = match id {

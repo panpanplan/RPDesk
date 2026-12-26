@@ -8,7 +8,7 @@ use rd_core::input::EnigoInjector;
 use rd_host::{lan_ips, HostSession, IceConfig};
 use rd_ice::turn::TurnConfig;
 use rd_protocol::signaling::{
-    auth_response, gen_code, gen_nonce, ClientMessage, ServerMessage, SignalPayload,
+    auth_response, gen_code, gen_nonce, AccountAction, AccountData, ClientMessage, ServerMessage, SignalPayload,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -60,6 +60,8 @@ pub struct Manager {
     inner: Arc<Mutex<Inner>>,
     out_tx: mpsc::UnboundedSender<ClientMessage>,
     host_reg: Arc<Mutex<HostReg>>,
+    account_pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<AccountData, String>>>>,
+    account_transport: AtomicBool,
 }
 
 #[derive(Clone, Serialize)]
@@ -126,6 +128,29 @@ impl Manager {
             })),
             out_tx,
             host_reg: Arc::new(Mutex::new(HostReg::default())),
+            account_pending: Mutex::new(HashMap::new()),
+            account_transport: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_account_transport(&self, secure: bool) {
+        self.account_transport.store(secure, Ordering::Relaxed);
+    }
+
+    pub async fn account_action(&self, action: AccountAction) -> Result<AccountData, String> {
+        if !self.account_transport.load(Ordering::Relaxed) {
+            return Err("账号功能需要 WSS 或本机回环信令地址".into());
+        }
+        if self.my_id().is_none() { return Err("信令服务器离线".into()); }
+        let request_id = gen_nonce();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.account_pending.lock().unwrap().insert(request_id.clone(), tx);
+        self.send(ClientMessage::Account { request_id: request_id.clone(), action });
+        let result = tokio::time::timeout(Duration::from_secs(30), rx).await;
+        self.account_pending.lock().unwrap().remove(&request_id);
+        match result {
+            Ok(Ok(result)) => result,
+            _ => Err("账号请求超时或信令连接已断开".into()),
         }
     }
 
@@ -234,6 +259,7 @@ impl Manager {
     }
 
     pub fn signaling_lost(&self) {
+        self.account_pending.lock().unwrap().clear();
         let reg = self.host_reg.lock().unwrap();
         for stop in reg.stop.values() {
             stop.store(true, Ordering::Relaxed);
@@ -293,6 +319,11 @@ impl Manager {
 
     pub fn on_message(&self, msg: ServerMessage, app: &AppHandle) {
         match msg {
+            ServerMessage::AccountReply { request_id, result } => {
+                if let Some(tx) = self.account_pending.lock().unwrap().remove(&request_id) {
+                    let _ = tx.send(result);
+                }
+            }
             ServerMessage::Registered { id } => {
                 self.inner.lock().unwrap().my_id = Some(id.clone());
                 let _ = app.emit("sig://registered", IdPayload { id });

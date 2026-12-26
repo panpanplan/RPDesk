@@ -9,7 +9,7 @@ pub enum DbError {
 }
 
 pub struct DevicesDb {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 impl DevicesDb {
@@ -24,11 +24,24 @@ impl DevicesDb {
 
     fn init(conn: Connection) -> Result<Self, DbError> {
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS devices (
+            "PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS devices (
                 id TEXT PRIMARY KEY,
                 secret_hash TEXT NOT NULL,
                 created INTEGER NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS accounts (
+                id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                salt BLOB NOT NULL,
+                password_hash BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS account_devices (
+                device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+                account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                name TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS account_devices_account ON account_devices(account_id);",
         )?;
         Ok(Self { conn: Mutex::new(conn) })
     }
@@ -85,5 +98,19 @@ mod tests {
         let a = db.allocate("h").unwrap();
         let b = db.allocate("h").unwrap();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn upgrades_existing_device_database_without_losing_identity() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE devices (id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, created INTEGER NOT NULL);
+             INSERT INTO devices VALUES ('123456789', 'existing-secret', 1);"
+        ).unwrap();
+        let db = DevicesDb::init(conn).unwrap();
+        assert!(db.verify("123456789", "existing-secret").unwrap());
+        let conn = db.conn.lock().unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
     }
 }

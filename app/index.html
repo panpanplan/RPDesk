@@ -38,7 +38,11 @@
               <div class="banner-actions"><button id="screen-permission" class="text-button">屏幕录制设置</button><button id="accessibility-permission" class="text-button">辅助功能设置</button><button id="check-permissions" class="text-button">重新检查</button></div>
             </div>
           </section>
-          <div class="workspace-grid">
+          <nav class="workspace-nav" aria-label="工作台导航">
+            <button id="nav-connect" class="workspace-tab active" type="button" aria-pressed="true"><svg class="icon"><use href="#i-connect"/></svg>远程连接</button>
+            <button id="nav-devices" class="workspace-tab" type="button" aria-pressed="false"><svg class="icon"><use href="#i-monitor"/></svg>账号与设备</button>
+          </nav>
+          <div id="connect-view" class="workspace-grid">
             <section class="device-card card">
               <div class="device-art" aria-hidden="true">
                 <svg viewBox="0 0 360 150" preserveAspectRatio="xMidYMid meet">
@@ -99,8 +103,40 @@
                 </div>
                 <div id="history-list" class="history-list" role="tabpanel"></div>
               </section>
+
             </div>
           </div>
+          <section id="account-view" class="account-view" hidden>
+            <div class="account-card card">
+              <div class="account-heading">
+                <div><div class="eyebrow">账号管理</div><h2>账号与设备</h2></div>
+                <span id="account-user" class="account-badge">未登录</span>
+              </div>
+              <p class="section-description">登录后绑定本机，在设备列表中管理和连接可信设备。</p>
+              <form id="account-form" class="account-form">
+                <div class="account-field"><label for="account-name">账号</label>
+                  <input id="account-name" autocomplete="username" minlength="3" maxlength="32" required placeholder="输入账号名" /></div>
+                <div class="account-field"><label for="account-password">密码</label>
+                  <input id="account-password" type="password" autocomplete="current-password" maxlength="128" required placeholder="注册密码至少 12 字节" /></div>
+                <div class="settings-save"><button class="primary-button" type="submit" value="login">登录</button><button class="secondary-button" type="submit" value="register">注册账号</button></div>
+              </form>
+              <div id="account-panel" hidden>
+                <form id="link-form" class="link-form">
+                  <div class="account-field"><label for="device-name">本机名称</label>
+                    <input id="device-name" maxlength="64" value="本机" required /></div>
+                  <button class="secondary-button" type="submit">绑定本机</button>
+                </form>
+                <div class="device-list-heading">
+                  <div><h3>设备列表 <span id="device-count" class="count">0</span></h3><p>选择在线设备后输入验证码即可连接。</p></div>
+                  <div class="settings-save account-actions"><button id="refresh-devices" class="secondary-button" type="button"><svg class="icon"><use href="#i-refresh"/></svg>刷新</button><button id="account-logout" class="secondary-button" type="button">退出登录</button></div>
+                </div>
+                <label class="device-search-label" for="device-search">筛选设备</label>
+                <input id="device-search" type="search" placeholder="按名称或识别码搜索" />
+                <div id="account-devices" class="account-devices"></div>
+              </div>
+              <div id="account-status" class="feedback" role="status" aria-live="polite"></div>
+            </div>
+          </section>
         </div>
         <section id="session" hidden>
           <div class="session-heading"><div><div class="eyebrow">远程控制</div><h1>会话画面</h1></div><span id="sessioninfo" class="session-badge"></span></div>

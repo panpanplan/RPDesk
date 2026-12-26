@@ -29,6 +29,14 @@ fn get_state(manager: State<Arc<Manager>>) -> String {
 }
 
 #[tauri::command]
+async fn account_action(
+    action: rd_protocol::signaling::AccountAction,
+    manager: State<'_, Arc<Manager>>,
+) -> Result<rd_protocol::signaling::AccountData, String> {
+    manager.account_action(action).await
+}
+
+#[tauri::command]
 fn refresh_code(app: tauri::AppHandle, manager: State<Arc<Manager>>) -> String {
     manager.refresh_code(&app)
 }
@@ -151,7 +159,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_identity, get_code, get_state, refresh_code, viewer_request, viewer_signal, viewer_candidate, ice_servers, disconnect,
+            get_identity, get_code, get_state, account_action, refresh_code, viewer_request, viewer_signal, viewer_candidate, ice_servers, disconnect,
             permissions::permission_status, permissions::open_permission_settings,
             settings::get_server_url, settings::save_server_url,
             settings::get_clipboard_receive, settings::save_clipboard_receive, read_clipboard_text,

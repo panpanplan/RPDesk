@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./style.css";
 import { sendFile } from "./file-transfer";
+import { initAccount, setAccountOnline } from "./account";
 import { hasLocalChange, shouldApplyRemote } from "./clipboard-sync";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -17,6 +18,22 @@ const sessioninfo = $<HTMLSpanElement>("sessioninfo");
 const video = $<HTMLVideoElement>("screen");
 const home = $<HTMLElement>("home");
 const connectButton = $<HTMLButtonElement>("connect");
+function showWorkspace(view: "connect" | "devices") {
+  $("connect-view").hidden = view !== "connect";
+  $("account-view").hidden = view !== "devices";
+  for (const name of ["connect", "devices"] as const) {
+    const button = $("nav-" + name);
+    button.classList.toggle("active", name === view);
+    button.setAttribute("aria-pressed", String(name === view));
+  }
+}
+$("nav-connect").addEventListener("click", () => showWorkspace("connect"));
+$("nav-devices").addEventListener("click", () => showWorkspace("devices"));
+initAccount((id) => {
+  showWorkspace("connect");
+  target.value = formatId(id);
+  remotecode.focus();
+});
 const settingsDialog = $<HTMLDialogElement>("settings-dialog");
 let pendingTarget: string | null = null;
 let requestTimer: ReturnType<typeof setTimeout> | undefined;
@@ -741,6 +758,7 @@ $("mute").addEventListener("click", () => {
 });
 
 listen<{ state: string }>("sig://state", (e) => {
+  setAccountOnline(e.payload.state === "online");
   conn.textContent = e.payload.state === "online" ? "在线" : e.payload.state === "connecting" ? "连接中" : "离线";
   conn.classList.toggle("online", e.payload.state === "online");
   $<HTMLElement>("hoststatus").parentElement?.classList.toggle("ready", e.payload.state === "online");
@@ -857,3 +875,5 @@ setInterval(async () => {
   dbg.textContent = `vw=${vw} fps=${fps} frames=${frames} lvl=${level.toFixed(3)} amuted=${remoteAudio?.muted}`;
 }, 1000);
 }
+
+invoke<string>("get_state").then(s => setAccountOnline(s === "online")).catch(console.error);
