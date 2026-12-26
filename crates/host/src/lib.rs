@@ -7,7 +7,7 @@ use rd_core::input::InputInjector;
 use rd_ice::mux::IceTransport;
 use rd_ice::stun;
 use rd_ice::turn::{TurnClient, TurnConfig};
-use rd_protocol::InputEvent;
+use rd_protocol::{InputEvent, MediaCommand, VideoQuality};
 use str0m::bwe::Bitrate;
 use str0m::change::SdpOffer;
 use str0m::media::{MediaKind, Mid};
@@ -15,6 +15,62 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+
+/// 会话异常结束时释放仍按下的键和鼠标按钮。
+struct InputGuard {
+    injector: Arc<Mutex<dyn InputInjector>>,
+    keys: std::collections::HashSet<String>,
+    buttons: Vec<rd_protocol::MouseButton>,
+}
+
+impl InputGuard {
+    fn apply(&mut self, event: &InputEvent) {
+        if let Err(error) = self.injector.lock().unwrap().apply(event) {
+            eprintln!("input inject error: {error}");
+            return;
+        }
+        match event {
+            InputEvent::Key { code, pressed: true } => { self.keys.insert(code.clone()); }
+            InputEvent::Key { code, pressed: false } => { self.keys.remove(code); }
+            InputEvent::MouseButton { button, pressed: true } => {
+                if !self.buttons.contains(button) { self.buttons.push(*button); }
+            }
+            InputEvent::MouseButton { button, pressed: false } => self.buttons.retain(|b| b != button),
+            _ => {}
+        }
+    }
+}
+
+impl Drop for InputGuard {
+    fn drop(&mut self) {
+        let mut injector = self.injector.lock().unwrap();
+        for code in self.keys.drain() {
+            let _ = injector.apply(&InputEvent::Key { code, pressed: false });
+        }
+        for button in self.buttons.drain(..) {
+            let _ = injector.apply(&InputEvent::MouseButton { button, pressed: false });
+        }
+    }
+}
+
+#[cfg(test)]
+mod input_guard_tests {
+    use super::*;
+    use rd_core::input::RecordingInjector;
+
+    #[test]
+    fn releases_pressed_inputs_on_drop() {
+        let recorder = Arc::new(Mutex::new(RecordingInjector::default()));
+        {
+            let mut guard = InputGuard { injector: recorder.clone(), keys: Default::default(), buttons: Vec::new() };
+            guard.apply(&InputEvent::Key { code: "KeyA".into(), pressed: true });
+            guard.apply(&InputEvent::MouseButton { button: rd_protocol::MouseButton::Left, pressed: true });
+        }
+        let events = &recorder.lock().unwrap().events;
+        assert!(events.contains(&InputEvent::Key { code: "KeyA".into(), pressed: false }));
+        assert!(events.contains(&InputEvent::MouseButton { button: rd_protocol::MouseButton::Left, pressed: false }));
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -189,33 +245,21 @@ impl HostSession {
         stop: Arc<AtomicBool>,
         bitrate: Arc<AtomicU32>,
         keyframe: Arc<AtomicBool>,
+        quality: Arc<AtomicU32>,
         bitrate_range: (u32, u32),
         mut candidate_rx: mpsc::UnboundedReceiver<String>,
         mut audio_rx: mpsc::UnboundedReceiver<Vec<u8>>,
         mut video_rx: mpsc::Receiver<Vec<u8>>,
     ) -> Result<(), HostError> {
+        let mut input = InputGuard { injector, keys: Default::default(), buttons: Vec::new() };
         let start = Instant::now();
         let mut media_buf = vec![0u8; 2000];
         let mut turn_buf = vec![0u8; 2000];
         let mut audio_clock: u64 = 0;
-        let mut dbg_t = Instant::now();
-        let mut dbg_v = 0u64;
-        let mut dbg_a = 0u64;
-        let mut dbg_to = 0u64;
-        let mut dbg_bwe = 0u32;
 
         loop {
             if stop.load(Ordering::Relaxed) || !self.rtc.is_alive() {
                 break;
-            }
-            if dbg_t.elapsed() > Duration::from_secs(2) {
-                {
-                    use std::io::Write;
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("E:/project/plan/remote-desktop/host_dbg.log") {
-                        let _ = writeln!(f, "[dbg] v={} a={} to={} bwe={} conn={}", dbg_v, dbg_a, dbg_to, dbg_bwe, self.rtc.is_connected());
-                    }
-                }
-                dbg_t = Instant::now(); dbg_v = 0; dbg_a = 0; dbg_to = 0;
             }
             let (timeout, events) = self.drain().await?;
             for ev in events {
@@ -227,9 +271,15 @@ impl HostSession {
                     Event::KeyframeRequest(_) => { keyframe.store(true, Ordering::Relaxed); }
                     Event::ChannelData(d) => {
                         if let Ok(ev) = serde_json::from_slice::<InputEvent>(&d.data) {
-                            if let Err(e) = injector.lock().unwrap().apply(&ev) {
-                                eprintln!("input inject error: {e}");
-                            }
+                            input.apply(&ev);
+                        } else if let Ok(MediaCommand::Quality { quality: q }) = serde_json::from_slice(&d.data) {
+                            let value = match q {
+                                VideoQuality::Smooth => 0,
+                                VideoQuality::Balanced => 1,
+                                VideoQuality::High => 2,
+                            };
+                            quality.store(value, Ordering::Relaxed);
+                            keyframe.store(true, Ordering::Relaxed);
                         }
                     }
                     Event::EgressBitrateEstimate(kind) => {
@@ -239,7 +289,7 @@ impl HostSession {
                             _ => bitrate_range.1 as u64,
                         } as u32;
                         bitrate.store(bps.clamp(bitrate_range.0, bitrate_range.1), Ordering::Relaxed);
-                        dbg_bwe = bps.clamp(bitrate_range.0, bitrate_range.1);
+
                     }
                     Event::IceConnectionStateChange(s) => eprintln!("ice state: {s:?}"),
                     _ => {}
@@ -250,7 +300,6 @@ impl HostSession {
             // 只在 sleep 分支喂会被常就绪的 audio_rx 饿死，故到期立即喂。
             let now = Instant::now();
             if now >= timeout {
-                dbg_to += 1;
                 self.rtc.handle_input(Input::Timeout(now))?;
                 continue;
             }
@@ -266,16 +315,16 @@ impl HostSession {
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
                     Some(r) = self.transport.recv_turn(&mut turn_buf) => { self.feed(r?, &turn_buf).await?; }
                     Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
-                    Some(packet) = audio_rx.recv() => { dbg_a += 1; self.send_audio(packet, &mut audio_clock); }
-                    Some(data) = video_rx.recv() => { dbg_v += 1; self.send_video(data, start); }
+                    Some(packet) = audio_rx.recv() => { self.send_audio(packet, &mut audio_clock); }
+                    Some(data) = video_rx.recv() => { self.send_video(data, start); }
                     _ = &mut sleep => { self.rtc.handle_input(Input::Timeout(Instant::now()))?; }
                 }
             } else {
                 tokio::select! {
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
                     Some(c) = candidate_rx.recv() => { let _ = self.add_remote_candidate(&c); }
-                    Some(packet) = audio_rx.recv() => { dbg_a += 1; self.send_audio(packet, &mut audio_clock); }
-                    Some(data) = video_rx.recv() => { dbg_v += 1; self.send_video(data, start); }
+                    Some(packet) = audio_rx.recv() => { self.send_audio(packet, &mut audio_clock); }
+                    Some(data) = video_rx.recv() => { self.send_video(data, start); }
                     _ = &mut sleep => { self.rtc.handle_input(Input::Timeout(Instant::now()))?; }
                 }
             }

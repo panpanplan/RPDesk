@@ -17,6 +17,7 @@ pub fn run_video_loop<C: Capture, E: VideoEncoder>(
     bitrate: Arc<AtomicU32>,
     keyframe: Arc<AtomicBool>,
     video_tx: mpsc::Sender<Vec<u8>>,
+    quality: Arc<AtomicU32>,
 ) {
     let interval = Duration::from_millis(1000 / fps.max(1) as u64);
     let mut last = Instant::now() - interval;
@@ -24,6 +25,9 @@ pub fn run_video_loop<C: Capture, E: VideoEncoder>(
     let mut cur_bitrate = bitrate.load(Ordering::Relaxed);
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
+        let interval = if quality.load(Ordering::Relaxed) == 0 {
+            Duration::from_millis(1000 / 15)
+        } else { interval };
         if now.duration_since(last) < interval {
             std::thread::sleep(Duration::from_millis(1));
             continue;
@@ -66,26 +70,14 @@ pub fn run_mf_video_loop<C: Capture>(
     bitrate: Arc<AtomicU32>,
     keyframe: Arc<AtomicBool>,
     video_tx: mpsc::Sender<Vec<u8>>,
-) {
+    quality: Arc<AtomicU32>,
+) -> C {
     use crate::hwenc::MfEvent;
     let mut cur_bitrate = bitrate.load(Ordering::Relaxed);
     let mut last_key = Instant::now();
-    let mut dbg_t = Instant::now();
-    let (mut ni, mut ho, mut ne, mut sent) = (0u64, 0u64, 0u64, 0u64);
-    {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("E:/project/plan/remote-desktop/video_dbg.log") {
-            let _ = writeln!(f, "[video] MF path start");
-        }
-    }
     while !stop.load(Ordering::Relaxed) {
-        if dbg_t.elapsed() > Duration::from_secs(2) {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("E:/project/plan/remote-desktop/video_dbg.log") {
-                let _ = writeln!(f, "[video] ni={} ho={} ne={} sent={}", ni, ho, ne, sent);
-            }
-            dbg_t = Instant::now(); ni = 0; ho = 0; ne = 0; sent = 0;
-        }
+        // MF 编码器固定尺寸，切换档位后由软件编码器接管。
+        if quality.load(Ordering::Relaxed) != 1 { break; }
         let target = bitrate.load(Ordering::Relaxed);
         if target != cur_bitrate { enc.set_bitrate(target); cur_bitrate = target; }
         if keyframe.swap(false, Ordering::Relaxed) || last_key.elapsed() > Duration::from_secs(2) {
@@ -94,11 +86,10 @@ pub fn run_mf_video_loop<C: Capture>(
         }
         match enc.next_event() {
             Ok(MfEvent::NeedInput) => {
-                ni += 1;
                 // NeedInput 是输入令牌，消费后必须喂帧，否则异步 MFT 停摆。有限重试 capture。
                 let mut frame = None;
                 for _ in 0..3 {
-                    if stop.load(Ordering::Relaxed) { return; }
+                    if stop.load(Ordering::Relaxed) { return capture; }
                     match capture.capture() {
                         Ok(i) => { frame = Some(i); break; }
                         Err(e) => eprintln!("mf video: capture error, retry: {e}"),
@@ -115,16 +106,16 @@ pub fn run_mf_video_loop<C: Capture>(
                 }
             }
             Ok(MfEvent::HaveOutput) => {
-                ho += 1;
                 match enc.process_output() {
-                    Ok(Some(data)) => { if !data.is_empty() { match video_tx.try_send(data) { Ok(())=>{sent+=1;}, Err(mpsc::error::TrySendError::Full(_))=>{}, Err(mpsc::error::TrySendError::Closed(_))=>break } } }
+                    Ok(Some(data)) => { if !data.is_empty() { match video_tx.try_send(data) { Ok(())=>{}, Err(mpsc::error::TrySendError::Full(_))=>{}, Err(mpsc::error::TrySendError::Closed(_))=>break } } }
                     Ok(None) => {}
                     Err(e) => { eprintln!("mf video: process_output error, stop: {e}"); break; }
                 }
             }
-            Ok(MfEvent::NoEvent) => { ne += 1; std::thread::sleep(Duration::from_millis(1)); }
+            Ok(MfEvent::NoEvent) => { std::thread::sleep(Duration::from_millis(1)); }
             Ok(MfEvent::Other) => {}
             Err(e) => { eprintln!("mf video: next_event error, stop: {e}"); break; }
         }
     }
+    capture
 }

@@ -19,6 +19,7 @@ pub enum ClientMessage {
     Signal { session: String, payload: SignalPayload },
     /// 通用转发：把一条 ServerMessage 发给会话对端（被控发 Challenge/AuthResult 用）。
     Relay { session: String, message: Box<ServerMessage> },
+    CloseSession { session: String },
     Heartbeat,
 }
 
@@ -32,6 +33,7 @@ pub enum ServerMessage {
     Auth { session: String, response: String },
     AuthResult { session: String, ok: bool, reason: Option<String> },
     Signal { session: String, payload: SignalPayload },
+    SessionClosed { session: String },
     Error { code: String, message: String },
     HeartbeatAck,
 }

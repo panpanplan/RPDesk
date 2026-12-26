@@ -117,10 +117,10 @@ async fn loopback_media_and_input() {
     let bit2 = bitrate.clone(); let key2 = keyframe.clone(); let stop3 = stop.clone();
     std::thread::spawn(move || {
         let encoder = OpenH264Encoder::new(1_000_000, 30).unwrap();
-        rd_core::video::run_video_loop(MockCapture { n: 0 }, encoder, stop3, 30, bit2, key2, video_tx);
+        rd_core::video::run_video_loop(MockCapture { n: 0 }, encoder, stop3, 30, bit2, key2, video_tx, Arc::new(std::sync::atomic::AtomicU32::new(1)));
     });
     let host_task = tokio::spawn(async move {
-        host.run(inj2, stop2, bitrate, keyframe, (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await
+        host.run(inj2, stop2, bitrate, keyframe, Arc::new(std::sync::atomic::AtomicU32::new(1)), (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await
     });
 
     // 4. 主控端阻塞驱动循环（std socket）放 spawn_blocking

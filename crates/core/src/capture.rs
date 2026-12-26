@@ -15,6 +15,43 @@ pub trait Capture {
     fn capture(&mut self) -> Result<RgbaImage, CaptureError>;
 }
 
+/// 画质档位由会话控制消息更新。高档使用显示器原生尺寸。
+pub struct QualityCapture<C> {
+    inner: C,
+    quality: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl<C: Capture> QualityCapture<C> {
+    pub fn new(inner: C, quality: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Self {
+        Self { inner, quality }
+    }
+
+    fn dimensions(&self, native: (u32, u32)) -> (u32, u32) {
+        use std::sync::atomic::Ordering;
+        match self.quality.load(Ordering::Relaxed) {
+            0 => (1280, 720),
+            2 => (native.0 & !1, native.1 & !1),
+            _ => (1920, 1080),
+        }
+    }
+}
+
+impl<C: Capture> Capture for QualityCapture<C> {
+    fn size(&self) -> Result<(u32, u32), CaptureError> {
+        Ok(self.dimensions(self.inner.size()?))
+    }
+
+    fn capture(&mut self) -> Result<RgbaImage, CaptureError> {
+        let img = self.inner.capture()?;
+        let (w, h) = self.dimensions((img.width(), img.height()));
+        if (img.width(), img.height()) == (w, h) {
+            Ok(img)
+        } else {
+            Ok(image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle))
+        }
+    }
+}
+
 /// trait 对象支持：视频线程用 Box<dyn Capture> 擦除 DXGI/xcap 后端类型。
 impl Capture for Box<dyn Capture> {
     fn size(&self) -> Result<(u32, u32), CaptureError> { (**self).size() }
@@ -221,6 +258,18 @@ pub use dxgi::DxgiCapture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_tracks_session_changes() {
+        use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
+        let quality = Arc::new(AtomicU32::new(1));
+        let capture = QualityCapture::new(FixedCapture, quality.clone());
+        assert_eq!(capture.size().unwrap(), (1920, 1080));
+        quality.store(0, Ordering::Relaxed);
+        assert_eq!(capture.size().unwrap(), (1280, 720));
+        quality.store(2, Ordering::Relaxed);
+        assert_eq!(capture.size().unwrap(), (100, 100));
+    }
 
     #[test]
     fn capture_primary_returns_nonempty_image() {

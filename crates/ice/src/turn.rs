@@ -43,10 +43,9 @@ impl TurnClient {
             vnet: None,
         };
         let client = Client::new(config).await.map_err(|e| TurnError::Turn(e.to_string()))?;
-        let c2 = client.clone();
-        tokio::spawn(async move {
-            let _ = c2.listen().await;
-        });
+        // listen() starts the receive loop. Start it before allocate() locks
+        // the client while waiting for the transaction response.
+        client.listen().await.map_err(|e| TurnError::Turn(e.to_string()))?;
         let relay_conn = client.allocate().await.map_err(|e| TurnError::Turn(e.to_string()))?;
         let relay: Arc<dyn Conn + Send + Sync> = Arc::new(relay_conn);
         let relay_addr = relay.local_addr().map_err(|e| TurnError::Turn(e.to_string()))?;
