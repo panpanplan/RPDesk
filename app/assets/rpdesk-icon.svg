@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="base" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#28366c"/>
+      <stop offset="0.55" stop-color="#18234d"/>
+      <stop offset="1" stop-color="#101735"/>
+    </linearGradient>
+    <linearGradient id="rear" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#b5a9ff"/>
+      <stop offset="1" stop-color="#7775ed"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#8bf8ef"/>
+      <stop offset="1" stop-color="#37c9ed"/>
+    </linearGradient>
+  </defs>
+  <rect x="96" y="104" width="832" height="832" rx="204" fill="#0c1230" opacity="0.22"/>
+  <rect x="96" y="92" width="832" height="832" rx="204" fill="url(#base)"/>
+  <rect x="98" y="94" width="828" height="828" rx="202" fill="none" stroke="#a4b5ff" stroke-opacity="0.22" stroke-width="4"/>
+  <rect x="229" y="267" width="371" height="277" rx="51" fill="#24315f" stroke="url(#rear)" stroke-width="36"/>
+  <rect x="403" y="426" width="392" height="294" rx="54" fill="#17254b" stroke="url(#front)" stroke-width="36"/>
+  <path d="M507 638 L681 501 M605 501 H681 V577" fill="none" stroke="url(#front)" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
