@@ -2,7 +2,7 @@
 
 基于 Rust、Tauri 2 和 WebRTC 的桌面远程控制应用。被控端采集屏幕与系统音频，主控端接收画面和声音，并发送键鼠输入。项目包含桌面客户端、信令服务和连接部署配置。
 
-[使用与配置指南](docs/USAGE.md) · [公网部署指南](deploy/DEPLOY.md) · [阶段 3 计划](docs/superpowers/plans/2026-12-25-phase3.md) · [MIT 许可证](LICENSE)
+[使用与配置指南](docs/USAGE.md) · [公网部署指南](deploy/DEPLOY.md) · [阶段 3 计划](docs/superpowers/plans/2026-12-25-phase3.md) · [阶段 4 账号与设备](docs/superpowers/plans/2026-12-26-phase4-accounts.md) · [MIT 许可证](LICENSE)
 
 ## 功能
 
@@ -10,6 +10,7 @@
 - 使用 WebRTC 传输 H.264 视频、Opus 音频和输入事件，支持 STUN/TURN 配置。
 - 支持画质选择、多显示器选择和经被控端授权的会话内切屏。
 - 支持手动收发文本剪贴板和主动开启的双向文本同步。文件可由主控端发送至被控端。
+- 支持账号注册、登录、绑定设备和查看在线设备列表。公网账号功能需要 WSS。
 - 提供本地访问记录、固定密码轮换和登录时启动设置。
 
 剪贴板、文件接收、固定密码及远程切屏需要在对应客户端主动开启。部分功能仍需 Windows 和 macOS 真机验收，详见阶段 3 计划。

@@ -94,3 +94,50 @@ async fn full_signaling_flow() {
         m => panic!("{m:?}"),
     }
 }
+
+#[tokio::test]
+async fn account_device_lifecycle_over_websocket() {
+    use rd_protocol::signaling::{AccountAction, AccountData};
+
+    async fn account(ws: &mut Ws, action: AccountAction) -> Result<AccountData, String> {
+        send(ws, ClientMessage::Account { request_id: "test".into(), action }).await;
+        match recv(ws).await {
+            ServerMessage::AccountReply { request_id, result } => {
+                assert_eq!(request_id, "test");
+                result
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    let url = start_server().await;
+    let mut first = connect(&url).await;
+    let mut second = connect(&url).await;
+    send(&mut first, ClientMessage::Register { id: None, secret_hash: Some("first".into()) }).await;
+    let first_id = match recv(&mut first).await {
+        ServerMessage::Registered { id } => id,
+        other => panic!("{other:?}"),
+    };
+    send(&mut second, ClientMessage::Register { id: None, secret_hash: Some("second".into()) }).await;
+    let second_id = match recv(&mut second).await {
+        ServerMessage::Registered { id } => id,
+        other => panic!("{other:?}"),
+    };
+    assert!(account(&mut first, AccountAction::List).await.is_err());
+    assert!(account(&mut first, AccountAction::Register {
+        username: "testuser".into(), password: "long test password".into(),
+    }).await.is_ok());
+    assert!(account(&mut first, AccountAction::LinkCurrent { name: "Desktop".into() }).await.is_ok());
+    assert!(account(&mut second, AccountAction::Login {
+        username: "testuser".into(), password: "long test password".into(),
+    }).await.is_ok());
+    assert!(account(&mut second, AccountAction::LinkCurrent { name: "Laptop".into() }).await.is_ok());
+    let list = account(&mut second, AccountAction::List).await.unwrap();
+    assert!(matches!(list, AccountData::Devices { devices } if devices.len() == 2
+        && devices.iter().any(|d| d.id == first_id && d.online && !d.current)
+        && devices.iter().any(|d| d.id == second_id && d.online && d.current)));
+    assert!(account(&mut second, AccountAction::Rename { id: first_id.clone(), name: "Home".into() }).await.is_ok());
+    assert!(account(&mut second, AccountAction::Remove { id: first_id }).await.is_ok());
+    assert!(account(&mut second, AccountAction::Logout).await.is_ok());
+    assert!(account(&mut second, AccountAction::List).await.is_err());
+}

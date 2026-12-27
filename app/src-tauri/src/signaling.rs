@@ -57,6 +57,11 @@ pub async fn run(
     url: String,
     mut out_rx: mpsc::UnboundedReceiver<ClientMessage>,
 ) {
+    let secure = url.parse::<tokio_tungstenite::tungstenite::http::Uri>().ok().is_some_and(|uri| {
+        uri.scheme_str() == Some("wss") || (uri.scheme_str() == Some("ws")
+            && uri.host().is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")))
+    });
+    manager.set_account_transport(secure);
     let mut backoff = Duration::from_secs(1);
     loop {
         manager.set_state(&app, "connecting");
@@ -72,7 +77,6 @@ pub async fn run(
                 if sink.send(Message::Text(serde_json::to_string(&reg).unwrap().into())).await.is_err() {
                     continue;
                 }
-                manager.set_state(&app, "online");
                 loop {
                     tokio::select! {
                         incoming = stream.next() => {

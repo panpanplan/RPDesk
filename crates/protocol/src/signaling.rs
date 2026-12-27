@@ -3,6 +3,34 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AccountAction {
+    Register { username: String, password: String },
+    Login { username: String, password: String },
+    Logout,
+    List,
+    LinkCurrent { name: String },
+    Rename { id: String, name: String },
+    Remove { id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountDevice {
+    pub id: String,
+    pub name: String,
+    pub online: bool,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccountData {
+    Profile { username: String },
+    Devices { devices: Vec<AccountDevice> },
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SignalPayload {
     Offer { sdp: String },
@@ -13,6 +41,7 @@ pub enum SignalPayload {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
+    Account { request_id: String, action: AccountAction },
     Register { id: Option<String>, secret_hash: Option<String> },
     Request { target: String },
     Auth { session: String, response: String },
@@ -26,6 +55,7 @@ pub enum ClientMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
+    AccountReply { request_id: String, result: Result<AccountData, String> },
     Registered { id: String },
     Requested { session: String },
     IncomingRequest { session: String, from: String },

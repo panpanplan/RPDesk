@@ -1,8 +1,12 @@
 pub mod db;
 pub mod hub;
+mod account;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
+use std::sync::Mutex;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
@@ -11,7 +15,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
-use rd_protocol::signaling::{ClientMessage, ServerMessage};
+use rd_protocol::signaling::{AccountAction, ClientMessage, ServerMessage};
 use tokio::sync::mpsc;
 
 use hub::{Hub, HubError};
@@ -69,6 +73,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: IpAddr) {
     });
 
     let mut my_id: Option<String> = None;
+    let mut account_id: Option<i64> = None;
     while let Some(Ok(msg)) = stream.next().await {
         let text = match msg {
             Message::Text(t) => t.to_string(),
@@ -81,6 +86,49 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: IpAddr) {
         };
         let hub = &state.hub;
         match cm {
+            ClientMessage::Account { request_id, action } => {
+                let Some(current) = my_id.clone() else {
+                    let _ = tx.send(ServerMessage::AccountReply { request_id, result: Err("设备尚未注册".into()) });
+                    continue;
+                };
+                // Bound password hashing work and limit attempts per source IP.
+                static ATTEMPTS: OnceLock<Mutex<HashMap<IpAddr, (u32, Instant)>>> = OnceLock::new();
+                static HASH_SLOTS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+                let hashing = matches!(&action, AccountAction::Register { .. } | AccountAction::Login { .. });
+                let mut permit = None;
+                if hashing {
+                    let mut attempts = ATTEMPTS.get_or_init(Default::default).lock().unwrap();
+                    let now = Instant::now();
+                    attempts.retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(60));
+                    if attempts.len() >= 10_000 && !attempts.contains_key(&ip) {
+                        let _ = tx.send(ServerMessage::AccountReply { request_id, result: Err("服务繁忙，请稍后重试".into()) });
+                        continue;
+                    }
+                    let entry = attempts.entry(ip).or_insert((0, now));
+                    entry.0 = entry.0.saturating_add(1);
+                    let allowed = entry.0 <= 10;
+                    drop(attempts);
+                    if allowed {
+                        permit = HASH_SLOTS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+                            .clone().try_acquire_owned().ok();
+                    }
+                    if permit.is_none() {
+                        let _ = tx.send(ServerMessage::AccountReply { request_id, result: Err("尝试次数过多，请稍后重试".into()) });
+                        continue;
+                    }
+                }
+                let hub = state.hub.clone();
+                let previous = account_id;
+                let response = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    hub.account_action(previous, &current, action)
+                }).await;
+                let result = match response {
+                    Ok((next, result)) => { account_id = next; result }
+                    Err(_) => Err("账号服务暂时不可用".into()),
+                };
+                let _ = tx.send(ServerMessage::AccountReply { request_id, result });
+            }
             ClientMessage::Register { id, secret_hash } => {
                 if my_id.is_some() || secret_hash.as_deref().unwrap_or_default().is_empty() {
                     let _ = tx.send(err_msg(HubError::BadSecret));
