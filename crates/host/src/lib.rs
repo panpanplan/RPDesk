@@ -177,6 +177,10 @@ pub struct HostSession {
     transport: IceTransport,
     video_mid: Option<Mid>,
     audio_mid: Option<Mid>,
+    /// 协商后的 RTP payload type 缓存，避免每帧/每音频包遍历 payload_params；
+    /// 每次 MediaAdded（含重协商）时清空并在下一次发送时惰性重建。
+    video_pt: Option<str0m::media::Pt>,
+    audio_pt: Option<str0m::media::Pt>,
     clipboard_receive: bool,
     clipboard_share: bool,
     displays: Option<Arc<rd_core::capture::DisplaySelection>>,
@@ -272,13 +276,13 @@ impl HostSession {
         let offer = SdpOffer::from_sdp_string(offer_sdp)?;
         let answer = rtc.sdp_api().accept_offer(offer)?;
 
-        let mut session = Self { rtc, transport, video_mid: None, audio_mid: None, clipboard_receive: false, clipboard_share: false, displays: None, audio_enabled: None, file_directory: None };
+        let mut session = Self { rtc, transport, video_mid: None, audio_mid: None, video_pt: None, audio_pt: None, clipboard_receive: false, clipboard_share: false, displays: None, audio_enabled: None, file_directory: None };
         let (_timeout, events) = session.drain().await?;
         for ev in events {
             if let Event::MediaAdded(m) = ev {
                 match m.kind {
-                    MediaKind::Video => session.video_mid = Some(m.mid),
-                    MediaKind::Audio => session.audio_mid = Some(m.mid),
+                    MediaKind::Video => { session.video_mid = Some(m.mid); session.video_pt = None; }
+                    MediaKind::Audio => { session.audio_mid = Some(m.mid); session.audio_pt = None; }
                 }
             }
         }
@@ -415,8 +419,8 @@ impl HostSession {
             for ev in events {
                 match ev {
                     Event::MediaAdded(m) => match m.kind {
-                        MediaKind::Video => self.video_mid = Some(m.mid),
-                        MediaKind::Audio => self.audio_mid = Some(m.mid),
+                        MediaKind::Video => { self.video_mid = Some(m.mid); self.video_pt = None; }
+                        MediaKind::Audio => { self.audio_mid = Some(m.mid); self.audio_pt = None; }
                     },
                     Event::KeyframeRequest(_) => { keyframe.store(true, Ordering::Relaxed); }
                     Event::ChannelOpen(id, label) if label == "input" && input_channel.is_none() => {
@@ -573,8 +577,26 @@ impl HostSession {
                             str0m::bwe::BweKind::Remb { estimate, .. } => estimate.as_u64(),
                             _ => bitrate_range.1 as u64,
                         } as u32;
-                        bitrate.store(bps.clamp(bitrate_range.0, bitrate_range.1), Ordering::Relaxed);
-
+                        // 码率天花板随实际编码分辨率联动（720p 4M / 1080p 8M /
+                        // 1440p 12M / 更高 16M，再受协商硬上限封顶）；无活动显示器
+                        // 的回环测试路径沿用固定硬上限。
+                        let ceiling = match self.displays.as_ref() {
+                            Some(displays) => {
+                                let active = displays.active();
+                                let (w, h) = rd_core::capture::effective_dimensions(
+                                    resolution.load(Ordering::Relaxed),
+                                    quality.load(Ordering::Relaxed),
+                                    (active.width, active.height),
+                                );
+                                rd_core::capture::bitrate_ceiling_for_dimensions(
+                                    w,
+                                    h,
+                                    bitrate_range.1,
+                                )
+                            }
+                            None => bitrate_range.1,
+                        };
+                        bitrate.store(bps.clamp(bitrate_range.0, ceiling), Ordering::Relaxed);
                     }
                     Event::IceConnectionStateChange(s) => eprintln!("ice state: {s:?}"),
                     _ => {}
@@ -673,8 +695,10 @@ impl HostSession {
     fn send_audio(&mut self, packet: Vec<u8>, audio_clock: &mut u64) {
         if let Some(mid) = self.audio_mid {
             if let Some(writer) = self.rtc.writer(mid) {
-                let pt = writer.payload_params().nth(0).map(|p| p.pt());
-                if let Some(pt) = pt {
+                if self.audio_pt.is_none() {
+                    self.audio_pt = writer.payload_params().next().map(|p| p.pt());
+                }
+                if let Some(pt) = self.audio_pt {
                     let audio_time = str0m::media::MediaTime::new(*audio_clock, str0m::media::Frequency::FORTY_EIGHT_KHZ);
                     let _ = writer.write(pt, Instant::now(), audio_time, packet);
                     *audio_clock += 960;
@@ -687,8 +711,10 @@ impl HostSession {
         if !self.rtc.is_connected() { return; }  // M-2：握手期间不写，避免陈旧 GOP 中段
         if let Some(mid) = self.video_mid {
             if let Some(writer) = self.rtc.writer(mid) {
-                let pt = writer.payload_params().nth(0).map(|p| p.pt());
-                if let Some(pt) = pt {
+                if self.video_pt.is_none() {
+                    self.video_pt = writer.payload_params().next().map(|p| p.pt());
+                }
+                if let Some(pt) = self.video_pt {
                     let media_time = (Instant::now() - start).into();
                     if let Err(e) = writer.write(pt, Instant::now(), media_time, data) {
                         eprintln!("video write error: {e}");

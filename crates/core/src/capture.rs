@@ -351,25 +351,56 @@ impl<C: Capture> QualityCapture<C> {
     }
 
     fn dimensions(&self, native: (u32, u32)) -> (u32, u32) {
-        use std::sync::atomic::Ordering;
-        let locked = self.resolution.load(Ordering::Relaxed);
-        if locked != 0 {
-            let width = ((locked >> 32) as u32) & !1;
-            let height = (locked as u32) & !1;
-            if width >= 2 && height >= 2 {
-                // 切换瞬间底层采集可能仍报旧尺寸：仅在锁定值超过原生尺寸时钳制，
-                // 避免对小屏做无意义上采样；正常情况下锁定值就等于新模式尺寸。
-                let width = width.min(native.0 & !1).max(2);
-                let height = height.min(native.1 & !1).max(2);
-                return (width, height);
-            }
-        }
-        match self.quality.load(Ordering::Relaxed) {
-            0 => (1280, 720),
-            2 => (native.0 & !1, native.1 & !1),
-            _ => (1920, 1080),
+        effective_dimensions(
+            self.resolution.load(std::sync::atomic::Ordering::Relaxed),
+            self.quality.load(std::sync::atomic::Ordering::Relaxed),
+            native,
+        )
+    }
+}
+
+/// 根据分辨率锁定/画质档位与采集器原生尺寸推导实际输出尺寸（偶数对齐）。
+///
+/// `locked` 打包为 `(width << 32) | height`，0 表示未锁定；`quality` 语义：
+/// 0=流畅 720p，2=原画（原生分辨率），其余=均衡 1080p。锁定值超过原生尺寸时
+/// 钳制到原生偶数尺寸，避免对小屏无意义上采样。采集尺寸查询与 host 码率天花板
+/// 共用此函数，保证两边对“实际编码分辨率”的判断一致。
+pub fn effective_dimensions(locked: u64, quality: u32, native: (u32, u32)) -> (u32, u32) {
+    if locked != 0 {
+        let width = ((locked >> 32) as u32) & !1;
+        let height = (locked as u32) & !1;
+        if width >= 2 && height >= 2 {
+            // 切换瞬间底层采集可能仍报旧尺寸：仅在锁定值超过原生尺寸时钳制，
+            // 避免对小屏做无意义上采样；正常情况下锁定值就等于新模式尺寸。
+            let width = width.min(native.0 & !1).max(2);
+            let height = height.min(native.1 & !1).max(2);
+            return (width, height);
         }
     }
+    match quality {
+        0 => (1280, 720),
+        2 => (native.0 & !1, native.1 & !1),
+        _ => (1920, 1080),
+    }
+}
+
+/// 按实际编码分辨率给出 BWE 目标码率天花板（屏幕内容 30fps 经验梯），
+/// 并以调用方硬上限 `hard_max` 封顶。
+///
+/// 720p 及以下不应套用 1080p 的 8Mbps 上限：弱网估计偏高时过宽的上限会让编码器
+/// 长期过冲、挤占延迟预算。这里只收紧高端；实际目标仍由 BWE 估计与码率下限决定。
+pub fn bitrate_ceiling_for_dimensions(width: u32, height: u32, hard_max: u32) -> u32 {
+    let pixels = width as u64 * height as u64;
+    let ladder = if pixels <= 1280 * 720 {
+        4_000_000
+    } else if pixels <= 1920 * 1080 {
+        8_000_000
+    } else if pixels <= 2560 * 1440 {
+        12_000_000
+    } else {
+        16_000_000
+    };
+    ladder.min(hard_max)
 }
 
 impl<C: Capture> Capture for QualityCapture<C> {
@@ -470,6 +501,45 @@ impl<C: Capture> Capture for ScaledCapture<C> {
     }
 }
 
+/// 把可能带 stride 行尾填充的帧缓冲逐行紧凑拷贝进 `dst`（RGBA/BGRA 均为 4BPP）。
+///
+/// DXGI/WGC 给的 `row_pitch` 常大于 `width*bpp`；此函数替代
+/// `FrameBuffer::as_nopadding_buffer` + `to_vec()` 的“去填充拷贝 + 整帧再拷贝”
+/// 双拷贝：直接写入最终拥有的像素 Vec。`dst` 已有足够容量/长度时复用其分配
+/// （配合 DXGI 回调里的旧帧缓冲回收，可消除每帧 ~8MB 的重新分配与缺页）。
+///
+/// 源长度不足、尺寸溢出时返回 `false` 且不越界。
+pub fn copy_packed_rows(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    row_pitch: usize,
+    bpp: usize,
+    dst: &mut Vec<u8>,
+) -> bool {
+    let Some(row_bytes) = width.checked_mul(bpp) else { return false };
+    let Some(frame_size) = row_bytes.checked_mul(height) else { return false };
+    let last_row_offset = row_pitch.checked_mul(height.saturating_sub(1)).unwrap_or(usize::MAX);
+    let Some(needed_src) = last_row_offset.checked_add(row_bytes) else { return false };
+    if src.len() < needed_src {
+        return false;
+    }
+    if dst.len() != frame_size {
+        dst.resize(frame_size, 0);
+    }
+    if row_pitch == row_bytes {
+        dst.copy_from_slice(&src[..frame_size]);
+    } else {
+        for y in 0..height {
+            let src_start = y * row_pitch;
+            let dst_start = y * row_bytes;
+            dst[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&src[src_start..src_start + row_bytes]);
+        }
+    }
+    true
+}
+
 /// DXGI / Windows Graphics Capture 捕获后端：后台线程推帧入最新帧缓冲（丢旧保新），
 /// capture() 取最新帧。帧率显著高于 xcap GDI BitBlt（~28fps）。
 #[cfg(windows)]
@@ -495,8 +565,6 @@ mod dxgi {
     /// 后台捕获回调：每帧转 RgbaImage 覆盖 latest（丢旧保新）。
     struct Handler {
         latest: LatestFrame,
-        // 复用去行填充的临时缓冲，避免每帧重分配
-        scratch: Vec<u8>,
     }
 
     impl GraphicsCaptureApiHandler for Handler {
@@ -504,7 +572,7 @@ mod dxgi {
         type Error = Box<dyn std::error::Error + Send + Sync>;
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-            Ok(Self { latest: ctx.flags, scratch: Vec::new() })
+            Ok(Self { latest: ctx.flags })
         }
 
         fn on_frame_arrived(
@@ -513,17 +581,43 @@ mod dxgi {
             _ctrl: InternalCaptureControl,
         ) -> Result<(), Self::Error> {
             let (w, h) = (frame.width(), frame.height());
-            // 返 Err 会永久 halt 捕获（crate 语义），瞬时错误只记录并跳过本帧
-            let buf = match frame.buffer() {
+            let (w_us, h_us) = (w as usize, h as usize);
+
+            // 丢旧保新前尝试回收旧帧的像素 Vec：若旧 Arc 仅剩 latest 槽一个属主，
+            // 说明编码流水线已释放，可复用其 ~w*h*4 字节分配；仍被占用则原样放回，
+            // 随最后一个 Arc 正常释放（回收命中率取决于生产/消费节奏，不影响正确性）。
+            let recycled = {
+                let mut slot = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+                match slot.take() {
+                    Some(old) => match Arc::try_unwrap(old) {
+                        Ok(img) => Some(img.into_raw()),
+                        Err(shared) => {
+                            *slot = Some(shared);
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            };
+            let mut storage = recycled.unwrap_or_default();
+
+            // buffer() 完成 GPU→staging 拷贝与 map；as_raw_buffer 给出含 stride
+            // 填充的映射内存。单次紧凑拷贝直接写入最终像素 Vec，取代历史的
+            // as_nopadding_buffer(去填充) + to_vec(整帧再拷贝) 双拷贝。
+            let mut buf = match frame.buffer() {
                 Ok(buf) => buf,
                 Err(e) => {
                     eprintln!("dxgi: frame buffer error, skip frame: {e}");
                     return Ok(());
                 }
             };
-            // Rgba8 为 4 字节/像素；as_nopadding_buffer 去掉行尾 stride 填充
-            let pixels = buf.as_nopadding_buffer(&mut self.scratch);
-            let Some(img) = RgbaImage::from_raw(w, h, pixels.to_vec()) else {
+            let pitch = buf.row_pitch() as usize;
+            let raw = buf.as_raw_buffer();
+            if !super::copy_packed_rows(raw, w_us, h_us, pitch, 4, &mut storage) {
+                eprintln!("dxgi: frame buffer too small ({w}x{h}, pitch={pitch}), skip frame");
+                return Ok(());
+            }
+            let Some(img) = RgbaImage::from_raw(w, h, storage) else {
                 eprintln!("dxgi: frame buffer size mismatch ({w}x{h}), skip frame");
                 return Ok(());
             };
@@ -666,6 +760,77 @@ mod tests {
         assert_eq!(hd.size().unwrap(), (1280, 720));
         lock.store(0, Ordering::Relaxed);
         assert_eq!(hd.size().unwrap(), (1920, 1080));
+    }
+
+    #[test]
+    fn effective_dimensions_follows_lock_and_quality() {
+        // 未锁定：画质档位固定输出。
+        assert_eq!(effective_dimensions(0, 0, (1920, 1080)), (1280, 720));
+        assert_eq!(effective_dimensions(0, 1, (1920, 1080)), (1920, 1080));
+        assert_eq!(effective_dimensions(0, 2, (1366, 768)), (1366, 768));
+        // 原画档对奇数原生尺寸向下做偶数对齐。
+        assert_eq!(effective_dimensions(0, 2, (1367, 769)), (1366, 768));
+        // 锁定优先于画质档位。
+        let lock = (1280u64 << 32) | 720;
+        assert_eq!(effective_dimensions(lock, 2, (1920, 1080)), (1280, 720));
+        // 锁定值超过原生尺寸时钳制到原生偶数尺寸。
+        assert_eq!(effective_dimensions(lock, 2, (100, 100)), (100, 100));
+        // 非法锁定值（宽或高 <2）回退到画质档位。
+        let bad_lock = (1u64 << 32) | 1;
+        assert_eq!(effective_dimensions(bad_lock, 0, (1920, 1080)), (1280, 720));
+    }
+
+    #[test]
+    fn bitrate_ceiling_tracks_resolution_ladder() {
+        // 720p 及以下：4M 档。
+        assert_eq!(bitrate_ceiling_for_dimensions(1280, 720, 8_000_000), 4_000_000);
+        assert_eq!(bitrate_ceiling_for_dimensions(640, 480, 8_000_000), 4_000_000);
+        // 1080p：8M 档（与原硬上限一致）。
+        assert_eq!(bitrate_ceiling_for_dimensions(1920, 1080, 8_000_000), 8_000_000);
+        // 1440p：12M 档，但调用方 8M 硬上限仍然封顶（不放松既有上限）。
+        assert_eq!(bitrate_ceiling_for_dimensions(2560, 1440, 8_000_000), 8_000_000);
+        assert_eq!(bitrate_ceiling_for_dimensions(2560, 1440, 20_000_000), 12_000_000);
+        // 4K：16M 档。
+        assert_eq!(bitrate_ceiling_for_dimensions(3840, 2160, 20_000_000), 16_000_000);
+    }
+
+    #[test]
+    fn copy_packed_rows_removes_stride_padding() {
+        // 4x2 RGBA，pitch=20：每行 16 字节像素 + 4 字节填充。
+        let mut src = Vec::new();
+        for y in 0..2u8 {
+            for x in 0..4u8 {
+                src.extend_from_slice(&[y * 10 + x, 1, 2, 3]);
+            }
+            src.extend_from_slice(&[0xEE; 4]); // 行尾填充
+        }
+        let mut dst = vec![0xAA; 3]; // 长度不符时应 resize 覆盖
+        assert!(copy_packed_rows(&src, 4, 2, 20, 4, &mut dst));
+        assert_eq!(dst.len(), 32);
+        assert_eq!(&dst[..4], &[0, 1, 2, 3]);
+        // 第二行紧凑拼接到偏移 16（旧实现会跳过 pitch 中的 4 字节填充）。
+        assert_eq!(&dst[16..20], &[10, 1, 2, 3]);
+        assert!(dst.iter().all(|&b| b != 0xEE));
+
+        // 无填充（pitch == row_bytes）：整段直拷。
+        let tight: Vec<u8> = (0..32).collect();
+        let mut dst2 = Vec::new();
+        assert!(copy_packed_rows(&tight, 4, 2, 16, 4, &mut dst2));
+        assert_eq!(dst2, tight);
+
+        // 源缓冲不足时返回 false 且不越界。
+        assert!(!copy_packed_rows(&src[..30], 4, 2, 20, 4, &mut dst2));
+    }
+
+    #[test]
+    fn copy_packed_rows_reuses_existing_allocation() {
+        let src = vec![7u8; 8]; // 2x1 RGBA，pitch=8 无填充
+        let mut dst = Vec::with_capacity(64);
+        dst.resize(8, 0);
+        let cap_before = dst.capacity();
+        assert!(copy_packed_rows(&src, 2, 1, 8, 4, &mut dst));
+        assert_eq!(dst, vec![7u8; 8]);
+        assert_eq!(dst.capacity(), cap_before, "same-size frame must not reallocate");
     }
 
     #[test]
