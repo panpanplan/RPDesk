@@ -29,3 +29,7 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Dxgi_Common",
 ] }
 windows-capture = "2.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-cf = "0.12"
+videotoolbox = "0.23"

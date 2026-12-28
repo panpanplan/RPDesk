@@ -28,3 +28,10 @@ rd-server = { path = "crates/server" }
 rd-protocol = { path = "crates/protocol" }
 rd-core = { path = "crates/core" }
 rd-host = { path = "crates/host" }
+
+# 发布构建优化视频热路径（RGBA→NV12/缩放/OpenH264 均受益于跨 crate 内联与单 codegen unit）。
+# thin LTO 在编译时间与运行性能间取平衡；debug/dev/test profile 保持默认以保证编译与测试速度。
+[profile.release]
+lto = "thin"
+codegen-units = 1
+

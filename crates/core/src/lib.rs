@@ -8,3 +8,5 @@ pub mod color;
 pub mod clipboard;
 #[cfg(windows)]
 pub mod hwenc;
+#[cfg(target_os = "macos")]
+pub mod vtenc;

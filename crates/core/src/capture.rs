@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use image::RgbaImage;
 use xcap::Monitor;
 
@@ -137,7 +139,7 @@ impl SwitchingCapture {
 impl Capture for SwitchingCapture {
     fn size(&self) -> Result<(u32, u32), CaptureError> { self.inner.size() }
 
-    fn capture(&mut self) -> Result<RgbaImage, CaptureError> {
+    fn capture(&mut self) -> Result<Arc<RgbaImage>, CaptureError> {
         if let Some(index) = self.selection.pending() {
             match capture_display(&self.selection.displays[index]).and_then(|mut capture| {
                 let frame = capture.capture()?;
@@ -159,7 +161,8 @@ impl Capture for SwitchingCapture {
 /// 注意：xcap 的 Monitor 含平台句柄，不是 Send——捕获器必须在使用它的线程内创建。
 pub trait Capture {
     fn size(&self) -> Result<(u32, u32), CaptureError>;
-    fn capture(&mut self) -> Result<RgbaImage, CaptureError>;
+    /// 返回共享帧（Arc）：后端可直接交出内部最新帧，视频链路在缩放/编码前避免整帧深拷。
+    fn capture(&mut self) -> Result<Arc<RgbaImage>, CaptureError>;
 }
 
 /// RGBA8 缩放到指定（通常为偶数）尺寸。远控视频帧率的关键路径：`image` 的 Triangle
@@ -180,19 +183,31 @@ pub fn resize_rgba(src: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
 }
 
 fn resize_rgba_fir(src: &RgbaImage, dst_w: u32, dst_h: u32) -> Result<RgbaImage, String> {
-    use fast_image_resize::images::Image;
+    use fast_image_resize::images::{Image, ImageRef};
     use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 
-    let mut src_image = Image::new(src.width(), src.height(), PixelType::U8x4);
-    src_image.buffer_mut().copy_from_slice(src.as_raw());
+    let (sw, sh) = (src.width(), src.height());
     let mut dst_image = Image::new(dst_w, dst_h, PixelType::U8x4);
     // Lanczos3 在 AVX2/SSE4 下仍是个位数毫秒，且对屏幕文字/细线比 Bilinear 更锐利。
     let options =
         ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
     let mut resizer = Resizer::new();
-    resizer
-        .resize(&src_image, &mut dst_image, Some(&options))
-        .map_err(|e| e.to_string())?;
+
+    // 零拷贝借用源帧（ImageRef 只持有 &[u8]）；仅当源缓冲对齐不满足要求时退化为一次拷贝。
+    match ImageRef::new(sw, sh, src.as_raw(), PixelType::U8x4) {
+        Ok(src_view) => {
+            resizer
+                .resize(&src_view, &mut dst_image, Some(&options))
+                .map_err(|e| e.to_string())?;
+        }
+        Err(_) => {
+            let src_image = Image::from_vec_u8(sw, sh, src.as_raw().clone(), PixelType::U8x4)
+                .map_err(|e| e.to_string())?;
+            resizer
+                .resize(&src_image, &mut dst_image, Some(&options))
+                .map_err(|e| e.to_string())?;
+        }
+    }
     RgbaImage::from_raw(dst_w, dst_h, dst_image.into_vec())
         .ok_or_else(|| "resized buffer has invalid length".to_string())
 }
@@ -223,13 +238,13 @@ impl<C: Capture> Capture for QualityCapture<C> {
         Ok(self.dimensions(self.inner.size()?))
     }
 
-    fn capture(&mut self) -> Result<RgbaImage, CaptureError> {
+    fn capture(&mut self) -> Result<Arc<RgbaImage>, CaptureError> {
         let img = self.inner.capture()?;
         let (w, h) = self.dimensions((img.width(), img.height()));
         if (img.width(), img.height()) == (w, h) {
             Ok(img)
         } else {
-            Ok(resize_rgba(&img, w, h))
+            Ok(Arc::new(resize_rgba(&img, w, h)))
         }
     }
 }
@@ -237,7 +252,7 @@ impl<C: Capture> Capture for QualityCapture<C> {
 /// trait 对象支持：视频线程用 Box<dyn Capture> 擦除 DXGI/xcap 后端类型。
 impl Capture for Box<dyn Capture> {
     fn size(&self) -> Result<(u32, u32), CaptureError> { (**self).size() }
-    fn capture(&mut self) -> Result<RgbaImage, CaptureError> { (**self).capture() }
+    fn capture(&mut self) -> Result<Arc<RgbaImage>, CaptureError> { (**self).capture() }
 }
 
 pub struct XcapCapture {
@@ -264,9 +279,10 @@ impl Capture for XcapCapture {
         Ok((w, h))
     }
 
-    fn capture(&mut self) -> Result<RgbaImage, CaptureError> {
+    fn capture(&mut self) -> Result<Arc<RgbaImage>, CaptureError> {
         self.monitor
             .capture_image()
+            .map(Arc::new)
             .map_err(|e| CaptureError::Xcap(e.to_string()))
     }
 }
@@ -293,17 +309,17 @@ impl<C: Capture> Capture for ScaledCapture<C> {
         Ok(self.target)
     }
 
-    fn capture(&mut self) -> Result<RgbaImage, CaptureError> {
+    fn capture(&mut self) -> Result<Arc<RgbaImage>, CaptureError> {
         let img = self.inner.capture()?;
         if (img.width(), img.height()) == self.target {
             return Ok(img);
         }
-        Ok(image::imageops::resize(
-            &img,
+        Ok(Arc::new(image::imageops::resize(
+            img.as_ref(),
             self.target.0,
             self.target.1,
             image::imageops::FilterType::Triangle,
-        ))
+        )))
     }
 }
 
@@ -416,7 +432,7 @@ mod dxgi {
             Ok(self.size)
         }
 
-        fn capture(&mut self) -> Result<RgbaImage, CaptureError> {
+        fn capture(&mut self) -> Result<Arc<RgbaImage>, CaptureError> {
             // 带超时等待首帧；捕获线程死亡（锁屏/桌面切换等）立即返 Err，不挂死也不返回陈旧帧
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -425,10 +441,11 @@ mod dxgi {
                         return Err(CaptureError::Xcap("capture thread finished".into()));
                     }
                 }
-                // 锁内 clone Arc（O(1)），锁外深拷，避免持锁深拷阻塞捕获回调
+                // 锁内 clone Arc（O(1)）直接交出共享帧，不再每帧深拷 8MB；
+                // 编码器只读该帧，后台回调到达的新帧会放进新的 Arc，互不影响。
                 let latest = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(img) = latest {
-                    return Ok((*img).clone());
+                    return Ok(img);
                 }
                 if Instant::now() > deadline {
                     return Err(CaptureError::Xcap("capture timeout".into()));
@@ -494,8 +511,8 @@ mod tests {
         fn size(&self) -> Result<(u32, u32), CaptureError> {
             Ok((100, 100))
         }
-        fn capture(&mut self) -> Result<RgbaImage, CaptureError> {
-            Ok(RgbaImage::from_pixel(100, 100, image::Rgba([1, 2, 3, 255])))
+        fn capture(&mut self) -> Result<Arc<RgbaImage>, CaptureError> {
+            Ok(Arc::new(RgbaImage::from_pixel(100, 100, image::Rgba([1, 2, 3, 255]))))
         }
     }
 

@@ -9,6 +9,8 @@ use openh264::OpenH264API;
 pub enum EncodeError {
     #[error("openh264: {0}")]
     OpenH264(String),
+    #[error("videotoolbox: {0}")]
+    VideoToolbox(String),
 }
 
 pub trait VideoEncoder {
@@ -16,6 +18,26 @@ pub trait VideoEncoder {
     fn encode(&mut self, frame: &RgbaImage) -> Result<Vec<u8>, EncodeError>;
     fn force_keyframe(&mut self);
     fn set_bitrate(&mut self, bps: u32);
+    /// 统计日志中的后端标签（SW=OpenH264 软编，VT/MF=硬件编码器）。
+    fn backend_label(&self) -> &'static str {
+        "SW"
+    }
+}
+
+/// 允许视频线程在运行期在不同后端（VideoToolbox / OpenH264）之间选择并擦除具体类型。
+impl VideoEncoder for Box<dyn VideoEncoder> {
+    fn encode(&mut self, frame: &RgbaImage) -> Result<Vec<u8>, EncodeError> {
+        (**self).encode(frame)
+    }
+    fn force_keyframe(&mut self) {
+        (**self).force_keyframe();
+    }
+    fn set_bitrate(&mut self, bps: u32) {
+        (**self).set_bitrate(bps);
+    }
+    fn backend_label(&self) -> &'static str {
+        (**self).backend_label()
+    }
 }
 
 pub struct OpenH264Encoder {

@@ -1,5 +1,11 @@
 listening-port=3478
-tls-listening-port=5349
+# 3478 同时监听 UDP 与 TCP（TCP 为封锁 UDP 的网络提供 TURN/TCP 兜底）。
+# TLS（turns:）监听端口，默认 5349；可用 TURN_TLS_PORT 覆盖。
+tls-listening-port=${TURN_TLS_PORT}
+# 可选：额外在 443 暴露 TLS（严格网络下伪装成 HTTPS）。
+# 由 gen-config.sh 依据 TURN_ALT_TLS_PORT 生成整行；未设置时此处为空。
+# 注意：与同机 Caddy/Nginx 的 443 监听冲突，需用独立 IP 或错开端口。
+${TURN_ALT_TLS_LINE}
 realm=${TURN_REALM}
 user=${TURN_USER}:${TURN_PASS}
 lt-cred-mech

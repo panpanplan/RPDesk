@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use rd_ice::{stun::srflx, turn::{TurnClient, TurnConfig}};
+use rd_ice::{stun::srflx, turn::{TurnClient, TurnConfig, TurnTransport}};
 use tokio::net::UdpSocket;
 
 #[tokio::test]
@@ -13,6 +13,7 @@ async fn relay_round_trip() {
         username: std::env::var("RD_TURN_USER").expect("RD_TURN_USER"),
         password: std::env::var("RD_TURN_PASS").expect("RD_TURN_PASS"),
         realm: std::env::var("RD_TURN_REALM").expect("RD_TURN_REALM"),
+        transport: TurnTransport::from_env(),
     };
     let peer = UdpSocket::bind("0.0.0.0:0").await.unwrap();
     let peer_addr = srflx(&peer, server.parse().unwrap()).await.unwrap();

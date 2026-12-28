@@ -26,13 +26,13 @@ impl Capture for MockCapture {
     fn size(&self) -> Result<(u32, u32), CaptureError> {
         Ok((640, 360))
     }
-    fn capture(&mut self) -> Result<RgbaImage, CaptureError> {
+    fn capture(&mut self) -> Result<Arc<RgbaImage>, CaptureError> {
         self.n += 1;
         let shift = (self.n * 7) % 640;
-        Ok(RgbaImage::from_fn(640, 360, |x, y| {
+        Ok(Arc::new(RgbaImage::from_fn(640, 360, |x, y| {
             let bar = if x >= shift && x < shift + 40 { 255 } else { 0 };
             Rgba([(x % 256) as u8, (y % 256) as u8, bar, 255])
-        }))
+        })))
     }
 }
 
@@ -117,7 +117,17 @@ async fn loopback_media_and_input() {
     let bit2 = bitrate.clone(); let key2 = keyframe.clone(); let stop3 = stop.clone();
     std::thread::spawn(move || {
         let encoder = OpenH264Encoder::new(1_000_000, 30).unwrap();
-        rd_core::video::run_video_loop(MockCapture { n: 0 }, encoder, stop3, 30, bit2, key2, video_tx, Arc::new(std::sync::atomic::AtomicU32::new(1)));
+        rd_core::video::run_video_loop(
+            MockCapture { n: 0 },
+            encoder,
+            stop3,
+            30,
+            bit2,
+            key2,
+            video_tx,
+            Arc::new(std::sync::atomic::AtomicU32::new(30)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        );
     });
     let host_task = tokio::spawn(async move {
         host.run(inj2, stop2, bitrate, keyframe, Arc::new(std::sync::atomic::AtomicU32::new(1)), (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await

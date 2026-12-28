@@ -1,5 +1,9 @@
 //! Task 0 spike：DXGI / Windows Graphics Capture 捕获帧率 bench（门禁）。
 //! 目标 fps 显著高于 xcap ~28fps（≥60）。windows-capture 2.0.1 的 API 以实际为准。
+
+// Windows 专用示例：整体放入门控模块，非 Windows 平台由文件末尾的桩 main 接管。
+#[cfg(target_os = "windows")]
+mod windows_only {
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -55,4 +59,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let n = *frames.lock().unwrap();
     println!("DXGI captured {n} frames in 3s => {:.1} fps", n as f64 / 3.0);
     Ok(())
+}
+} // mod windows_only
+
+#[cfg(target_os = "windows")]
+fn main() {
+    windows_only::main().expect("dxgi_bench failed");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn main() {
+    eprintln!("dxgi_bench 仅支持 Windows（DXGI / Windows Graphics Capture）");
 }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use rd_core::capture::{displays, DisplaySelection};
 use rd_core::input::EnigoInjector;
 use rd_host::{lan_ips, HostSession, IceConfig};
-use rd_ice::turn::TurnConfig;
+use rd_ice::turn::{TurnConfig, TurnTransport};
 use rd_protocol::signaling::{
     auth_response, gen_code, gen_nonce, AccountAction, AccountData, ClientMessage, ServerMessage, SignalPayload,
 };
@@ -102,6 +102,7 @@ fn ice_cfg_from_env() -> IceConfig {
         username: std::env::var("RD_TURN_USER").unwrap_or_default(),
         password: std::env::var("RD_TURN_PASS").unwrap_or_default(),
         realm: std::env::var("RD_TURN_REALM").unwrap_or_default(),
+        transport: TurnTransport::from_env(),
     });
     IceConfig { stun_server: stun, turn }
 }
@@ -244,8 +245,22 @@ impl Manager {
             servers.push(serde_json::json!({ "urls": format!("stun:{s}") }));
         }
         if let Some(t) = &cfg.turn {
+            // 同一组凭据下发多种传输：浏览器按网络环境自行选择。
+            // - turn/UDP：默认低延迟；
+            // - turn/TCP：封锁 UDP 的网络走 coturn 3478 TCP；
+            // - turns/TLS：若配置 RD_TURN_TLS_SERVER（通常指向 coturn 443 TLS），
+            //   严格企业网/校园网下伪装成 HTTPS 出站。
+            let mut urls = vec![
+                format!("turn:{}?transport=udp", t.turn_server),
+                format!("turn:{}?transport=tcp", t.turn_server),
+            ];
+            if let Ok(tls_server) = std::env::var("RD_TURN_TLS_SERVER") {
+                if !tls_server.trim().is_empty() {
+                    urls.push(format!("turns:{}?transport=tcp", tls_server.trim()));
+                }
+            }
             servers.push(serde_json::json!({
-                "urls": format!("turn:{}", t.turn_server),
+                "urls": urls,
                 "username": t.username,
                 "credential": t.password,
             }));
@@ -536,8 +551,23 @@ impl Manager {
                 // 屏幕内容起步 4Mbps；运行期由 str0m BWE 在 1–8Mbps 区间回写（见 host.run）。
                 let bitrate = Arc::new(std::sync::atomic::AtomicU32::new(4_000_000));
                 let keyframe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                // quality=用户手动档（host run 的 DataChannel 写入）；effective_quality 是
+                // 弱网自适应后的实际捕获档，fps_cap 是自适应帧率上限，dropped 为发送丢帧计数。
                 let quality = Arc::new(std::sync::atomic::AtomicU32::new(1));
-                let v_quality = quality.clone();
+                let effective_quality = Arc::new(std::sync::atomic::AtomicU32::new(1));
+                let fps_cap = Arc::new(std::sync::atomic::AtomicU32::new(30));
+                let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                rd_core::video::spawn_adaptive_controller(
+                    stop.clone(),
+                    quality.clone(),
+                    effective_quality.clone(),
+                    fps_cap.clone(),
+                    bitrate.clone(),
+                    dropped.clone(),
+                );
+                let v_effective = effective_quality.clone();
+                let v_fps = fps_cap.clone();
+                let v_dropped = dropped.clone();
                 let v_stop = stop.clone(); let v_bit = bitrate.clone(); let v_key = keyframe.clone();
                 std::thread::spawn(move || {
                     let capture = match rd_core::capture::SwitchingCapture::new(display, v_key.clone()) {
@@ -547,9 +577,10 @@ impl Manager {
                             return;
                         }
                     };
-                    let capture = rd_core::capture::QualityCapture::new(capture, v_quality.clone());
+                    let capture = rd_core::capture::QualityCapture::new(capture, v_effective.clone());
                     // Windows：MF 硬编优先，循环内随画质/分辨率重建编码器；仅当 MF 初始不可用
                     // 或发生致命错误返回时，才在同线程用 OpenH264 软编兜底（fps 拉接口）。
+                    // 自适应线程改写 v_effective 后，MF 循环经 capture.size() 检测尺寸并重建。
                     #[cfg(windows)]
                     let capture = {
                         let mut capture = capture;
@@ -560,7 +591,7 @@ impl Manager {
                             v_bit.clone(),
                             v_key.clone(),
                             video_tx.clone(),
-                            v_quality.clone(),
+                            v_effective.clone(),
                         );
                         if v_stop.load(Ordering::Relaxed) {
                             return;
@@ -568,10 +599,45 @@ impl Manager {
                         eprintln!("[video] MF path ended; switching to OpenH264 software encoding");
                         capture
                     };
-                    let enc = match rd_core::encode::OpenH264Encoder::new(v_bit.load(Ordering::Relaxed), 30) {
-                        Ok(e) => e, Err(_) => return,
+                    // macOS 优先 VideoToolbox 硬编；创建失败回退 OpenH264 软编。
+                    // Box<dyn VideoEncoder> 擦除后端类型，run_video_loop 对两者统一驱动。
+                    let enc: Box<dyn rd_core::encode::VideoEncoder> = {
+                        #[cfg(target_os = "macos")]
+                        {
+                            match rd_core::vtenc::VideoToolboxEncoder::new(
+                                1920,
+                                1080,
+                                30,
+                                v_bit.load(Ordering::Relaxed),
+                            ) {
+                                Ok(hardware) => {
+                                    eprintln!("[video] VideoToolbox H.264 hardware encoder started");
+                                    Box::new(hardware)
+                                }
+                                Err(error) => {
+                                    eprintln!("[video] VideoToolbox unavailable ({error}); fallback to OpenH264");
+                                    match rd_core::encode::OpenH264Encoder::new(
+                                        v_bit.load(Ordering::Relaxed),
+                                        30,
+                                    ) {
+                                        Ok(software) => Box::new(software),
+                                        Err(_) => return,
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            match rd_core::encode::OpenH264Encoder::new(
+                                v_bit.load(Ordering::Relaxed),
+                                30,
+                            ) {
+                                Ok(software) => Box::new(software),
+                                Err(_) => return,
+                            }
+                        }
                     };
-                    rd_core::video::run_video_loop(capture, enc, v_stop, 30, v_bit, v_key, video_tx, v_quality);
+                    rd_core::video::run_video_loop(capture, enc, v_stop, 30, v_bit, v_key, video_tx, v_fps, v_dropped);
                 });
                 // 音频线程：环回捕获 → opus 编码 → 送 run loop 转发。
                 let (audio_tx, audio_rx) = mpsc::unbounded_channel();
@@ -590,10 +656,13 @@ impl Manager {
                         Err(_) => return,
                     };
                     while !audio_stop.load(Ordering::Relaxed) {
-                        let frame = audio_fb.take_frame();
-                        if let Ok(packet) = enc.encode(&frame) {
-                            if audio_tx.send(packet).is_err() {
-                                break;
+                        // 仅在攒满 20ms 真实样本时编码单声道帧；无新样本则跳过，不补零、不发静音包
+                        // （Opus DTX 由编码器内部处理持续静音）。
+                        if let Some(frame) = audio_fb.take_mono_frame_if_ready() {
+                            if let Ok(packet) = enc.encode(&frame) {
+                                if audio_tx.send(packet).is_err() {
+                                    break;
+                                }
                             }
                         }
                         std::thread::sleep(Duration::from_millis(20));

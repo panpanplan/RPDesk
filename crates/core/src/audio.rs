@@ -8,6 +8,12 @@ pub const CHANNELS: usize = 2;
 pub const FRAME_SAMPLES_PER_CH: usize = 960; // 20ms @48kHz
 pub const FRAME_LEN: usize = FRAME_SAMPLES_PER_CH * CHANNELS; // 1920 交错
 
+/// 远控语音场景：单声道 40kbps + DTX，相比原 64kbps 立体声每 20ms 省约 80 字节。
+pub const ENCODE_CHANNELS: audiopus::Channels = audiopus::Channels::Mono;
+pub const ENCODE_BITRATE_BPS: i32 = 40_000;
+/// opus_defines.h: OPUS_SET_DTX_REQUEST。audiopus 0.2 未封装 DTX setter，走原始 ctl。
+const OPUS_SET_DTX_REQUEST: i32 = 4016;
+
 /// 将设备交错 PCM 连续转换为 48 kHz 双声道，保留跨回调的插值位置。
 struct StereoResampler {
     rate: u64,
@@ -74,6 +80,24 @@ impl FrameBuffer {
         buf.drain(..n);
         frame
     }
+
+    /// 仅当缓冲已累积完整一帧立体声（FRAME_LEN）时取出并下混为单声道 960 样本。
+    ///
+    /// 不足一帧（启动期/音频设备无新数据）返回 `None`：调用方跳过本次编码，
+    /// 不再每 20ms 无条件编码补零帧。
+    pub fn take_mono_frame_if_ready(&self) -> Option<Vec<f32>> {
+        let mut buf = self.inner.lock().unwrap();
+        if buf.len() < FRAME_LEN {
+            return None;
+        }
+        let mut mono = vec![0f32; FRAME_SAMPLES_PER_CH];
+        for i in 0..FRAME_SAMPLES_PER_CH {
+            // 立体声交错 → 单声道平均，避免单声道设备复制成的左右两份产生音量差。
+            mono[i] = (buf[i * 2] + buf[i * 2 + 1]) * 0.5;
+        }
+        buf.drain(..FRAME_LEN);
+        Some(mono)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -94,15 +118,20 @@ impl OpusEncoder {
     pub fn new() -> Result<Self, AudioError> {
         let mut enc = audiopus::coder::Encoder::new(
             audiopus::SampleRate::Hz48000,
-            audiopus::Channels::Stereo,
-            audiopus::Application::Audio,
+            ENCODE_CHANNELS,
+            // VoIP 模式针对语音优化（更好的低码率谱形状 + 内部静默处理），远控传的是系统语音/提示音。
+            audiopus::Application::Voip,
         )
         .map_err(|e| AudioError::Opus(e.to_string()))?;
-        enc.set_bitrate(audiopus::Bitrate::BitsPerSecond(64000))
+        enc.set_bitrate(audiopus::Bitrate::BitsPerSecond(ENCODE_BITRATE_BPS))
+            .map_err(|e| AudioError::Opus(e.to_string()))?;
+        // 开启 DTX：静音/稳态背景音期间 Opus 只发极小的舒适噪声包，省带宽给视频。
+        enc.set_encoder_ctl_request(OPUS_SET_DTX_REQUEST, 1)
             .map_err(|e| AudioError::Opus(e.to_string()))?;
         Ok(Self { enc })
     }
 
+    /// `pcm` 必须是单声道 20ms（960 个 f32），由 [`FrameBuffer::take_mono_frame_if_ready`] 产出。
     pub fn encode(&self, pcm: &[f32]) -> Result<Vec<u8>, AudioError> {
         let mut out = [0u8; 4000];
         let n = self
@@ -205,11 +234,31 @@ mod tests {
     }
 
     #[test]
-    fn opus_sine_roundtrip_non_silent() {
+    fn mono_frame_waits_for_full_frame_and_downmixes() {
+        let fb = FrameBuffer::default();
+        // 不足一帧：不编码补零
+        fb.push(&[0.5f32; FRAME_LEN - 1]);
+        assert!(fb.take_mono_frame_if_ready().is_none());
+        // 补齐一帧：返回 960 个单声道样本，左右平均
+        let mut stereo = vec![0.4f32; FRAME_LEN];
+        for i in 0..FRAME_SAMPLES_PER_CH {
+            stereo[i * 2] = 0.8;
+            stereo[i * 2 + 1] = 0.2;
+        }
+        fb.push(&stereo);
+        let mono = fb.take_mono_frame_if_ready().expect("full frame ready");
+        assert_eq!(mono.len(), FRAME_SAMPLES_PER_CH);
+        assert!((mono[0] - 0.5).abs() < 1e-6);
+        // 恰好取走 FRAME_LEN，先前不足一帧的残留仍在（与新帧拼接后被一起消费）
+        assert!(fb.take_mono_frame_if_ready().is_none());
+    }
+
+    #[test]
+    fn opus_mono_sine_roundtrip_non_silent() {
         let enc = OpusEncoder::new().unwrap();
-        let pcm: Vec<f32> = (0..FRAME_LEN)
+        let pcm: Vec<f32> = (0..FRAME_SAMPLES_PER_CH)
             .map(|i| {
-                let t = (i / CHANNELS) as f32 / SAMPLE_RATE as f32;
+                let t = i as f32 / SAMPLE_RATE as f32;
                 (t * 440.0 * 2.0 * std::f32::consts::PI).sin() * 0.5
             })
             .collect();
@@ -218,10 +267,10 @@ mod tests {
 
         let mut dec = audiopus::coder::Decoder::new(
             audiopus::SampleRate::Hz48000,
-            audiopus::Channels::Stereo,
+            audiopus::Channels::Mono,
         )
         .unwrap();
-        let mut out = vec![0f32; FRAME_LEN];
+        let mut out = vec![0f32; FRAME_SAMPLES_PER_CH];
         let n = dec.decode_float(Some(&packet), &mut out, false).unwrap();
         assert!(n > 0);
         let energy: f32 = out.iter().map(|s| s * s).sum();

@@ -160,12 +160,17 @@ renderHistory();
 
 let pc: RTCPeerConnection | null = null;
 let dc: RTCDataChannel | null = null;
+// 高频鼠标移动走独立的不可靠无序通道；未打开时回退到可靠的 input 通道。
+let mouseDc: RTCDataChannel | null = null;
 let fileChannel: RTCDataChannel | null = null;
 let fileAbort: AbortController | null = null;
 let currentSession: string | null = null;
 let remoteAudio: HTMLAudioElement | null = null;
 let audioMuted = false;
 let inputCaptured = false;
+// 鼠标移动按动画帧合帧：一帧内的多个 mousemove 只保留最新坐标，避免高轮询率鼠标刷屏。
+let pendingMouseMove: { x: number; y: number } | null = null;
+let mouseMoveRaf = 0;
 const pressedKeys = new Set<string>();
 const pressedButtons = new Set<number>();
 const buttons = ["left", "middle", "right"];
@@ -585,11 +590,28 @@ function sendInput(ev: unknown) {
   if (dc?.readyState === "open") dc.send(JSON.stringify(ev));
 }
 
+function sendMouseMove(move: { x: number; y: number }) {
+  const payload = JSON.stringify({ type: "mouse_move", x: move.x, y: move.y });
+  // 优先不可靠无序通道：光标位置允许丢旧帧；通道未就绪时回退可靠 input 通道。
+  if (mouseDc?.readyState === "open") mouseDc.send(payload);
+  else if (dc?.readyState === "open") dc.send(payload);
+}
+
+function flushMouseMove() {
+  mouseMoveRaf = 0;
+  const move = pendingMouseMove;
+  pendingMouseMove = null;
+  if (move && inputCaptured) sendMouseMove(move);
+}
+
 function releaseInput() {
   for (const code of pressedKeys) sendInput({ type: "key", code, pressed: false });
   for (const button of pressedButtons) sendInput({ type: "mouse_button", button: buttons[button], pressed: false });
   pressedKeys.clear();
   pressedButtons.clear();
+  if (mouseMoveRaf) cancelAnimationFrame(mouseMoveRaf);
+  mouseMoveRaf = 0;
+  pendingMouseMove = null;
   inputCaptured = false;
 }
 
@@ -607,6 +629,8 @@ async function startViewer(session: string) {
   dc = pc.createDataChannel("input");
   const inputChannel = dc;
   dc.onmessage = event => handleHostMessage(inputChannel, event.data);
+  // 不可靠、无序、零重传：鼠标移动只关心最新位置，丢包不阻塞其他通道。
+  mouseDc = pc.createDataChannel("mouse", { ordered: false, maxRetransmits: 0 });
   const files = pc.createDataChannel("files");
   fileChannel = files;
   files.onopen = () => { if (fileChannel === files) sendFileButton.disabled = false; };
@@ -677,7 +701,10 @@ function teardown() {
   fileAbort?.abort();
   fileChannel = null;
   sendFileButton.disabled = true;
-  pc?.close(); pc = null; dc = null;
+  pc?.close(); pc = null; dc = null; mouseDc = null;
+  if (mouseMoveRaf) cancelAnimationFrame(mouseMoveRaf);
+  mouseMoveRaf = 0;
+  pendingMouseMove = null;
   video.srcObject = null;
   if (remoteAudio) { remoteAudio.srcObject = null; remoteAudio = null; }
   sessionSec.hidden = true;
@@ -813,7 +840,9 @@ listen<{ code: string; message: string }>("sig://error", (e) => { finishRequest(
 video.addEventListener("mousemove", (e) => {
   if (!inputCaptured) return;
   const r = video.getBoundingClientRect();
-  sendInput({ type: "mouse_move", x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height });
+  // 只暂存最新坐标，由 requestAnimationFrame 合并为每渲染帧最多一条 mouse_move。
+  pendingMouseMove = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+  if (!mouseMoveRaf) mouseMoveRaf = requestAnimationFrame(flushMouseMove);
 });
 video.addEventListener("mousedown", (e) => {
   e.preventDefault();

@@ -55,6 +55,55 @@ impl Drop for InputGuard {
     }
 }
 
+/// 输入注入 worker：OS 注入（CGEvent/SendInput）可能因系统调用或互斥锁阻塞，
+/// 不能跑在 str0m 事件循环线程上（一次卡顿会拖住收包/心跳/媒体发送）。
+///
+/// 单个 worker 线程 + 单生产者 std mpsc 通道：同一 run 循环发出的事件严格保序，
+/// 高频 MouseMove 与点击/按键共用同一队列。Drop/shutdown 先丢 sender 再 join，
+/// 保证 `HostSession::run` 返回前队列里的事件已全部注入、InputGuard 已释放按键。
+struct InputWorker {
+    tx: Option<std::sync::mpsc::Sender<InputEvent>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InputWorker {
+    fn start(injector: Arc<Mutex<dyn InputInjector>>) -> Result<Self, HostError> {
+        let (tx, rx) = std::sync::mpsc::channel::<InputEvent>();
+        let handle = std::thread::Builder::new()
+            .name("rd-input-inject".to_string())
+            .spawn(move || {
+                let mut guard =
+                    InputGuard { injector, keys: Default::default(), buttons: Vec::new() };
+                while let Ok(event) = rx.recv() {
+                    guard.apply(&event);
+                }
+                // rx 断开后 guard 在此 drop：自动释放仍按下的键/按钮。
+            })?;
+        Ok(Self { tx: Some(tx), handle: Some(handle) })
+    }
+
+    fn send(&self, event: InputEvent) {
+        if let Some(tx) = &self.tx {
+            // 接收端仅在 worker 线程 panic 时消失；此时输入注入已不可用，忽略即可。
+            let _ = tx.send(event);
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for InputWorker {
+    fn drop(&mut self) {
+        // 错误提前返回路径也要确定性地排空队列并 join，避免会话结束后输入线程游离。
+        self.shutdown();
+    }
+}
+
 #[cfg(test)]
 mod input_guard_tests {
     use super::*;
@@ -71,6 +120,32 @@ mod input_guard_tests {
         let events = &recorder.lock().unwrap().events;
         assert!(events.contains(&InputEvent::Key { code: "KeyA".into(), pressed: false }));
         assert!(events.contains(&InputEvent::MouseButton { button: rd_protocol::MouseButton::Left, pressed: false }));
+    }
+
+    #[test]
+    fn worker_drains_in_order_and_releases_on_shutdown() {
+        let recorder = Arc::new(Mutex::new(RecordingInjector::default()));
+        let mut worker = InputWorker::start(recorder.clone()).unwrap();
+        worker.send(InputEvent::Key { code: "KeyA".into(), pressed: true });
+        for i in 0..50 {
+            worker.send(InputEvent::MouseMove { x: f64::from(i) / 50.0, y: 0.5 });
+        }
+        worker.send(InputEvent::Key { code: "KeyA".into(), pressed: false });
+        worker.shutdown();
+        let events = &recorder.lock().unwrap().events;
+        // shutdown 返回前 52 个事件必须全部按序注入（run() 返回后断言的依赖）
+        assert_eq!(events.len(), 52);
+        assert!(matches!(events[0], InputEvent::Key { pressed: true, .. }));
+        assert!(matches!(events[51], InputEvent::Key { pressed: false, .. }));
+
+        // 异常路径：只按下不抬起，drop worker 也必须释放按键
+        let recorder2 = Arc::new(Mutex::new(RecordingInjector::default()));
+        {
+            let worker2 = InputWorker::start(recorder2.clone()).unwrap();
+            worker2.send(InputEvent::Key { code: "KeyB".into(), pressed: true });
+        }
+        let events2 = &recorder2.lock().unwrap().events;
+        assert!(events2.contains(&InputEvent::Key { code: "KeyB".into(), pressed: false }));
     }
 }
 
@@ -274,7 +349,8 @@ impl HostSession {
         mut audio_rx: mpsc::UnboundedReceiver<Vec<u8>>,
         mut video_rx: mpsc::Receiver<Vec<u8>>,
     ) -> Result<(), HostError> {
-        let mut input = InputGuard { injector, keys: Default::default(), buttons: Vec::new() };
+        // 输入注入移出媒体 run loop：OS 注入阻塞不再卡住 str0m 收发包循环。
+        let mut input = InputWorker::start(injector)?;
         let (clipboard_reply_tx, mut clipboard_reply_rx) = mpsc::channel::<ClipboardCommand>(4);
         let clipboard_tx = if self.clipboard_receive {
             let (tx, mut rx) = mpsc::channel::<(String, Option<u32>)>(1);
@@ -315,6 +391,9 @@ impl HostSession {
         let mut file_reply_tx = Some(file_reply_tx);
         let mut file_channel = None;
         let mut input_channel = None;
+        // 独立的高频鼠标移动通道（浏览器侧以 ordered=false/maxRetransmits=0 创建）。
+        // 与可靠有序的 input 通道分离，避免丢失/乱序的光标包阻塞点击、按键和控制消息。
+        let mut mouse_channel = None;
         let mut file_tx: Option<mpsc::Sender<(bool, Vec<u8>)>> = None;
         let start = Instant::now();
         let mut media_buf = vec![0u8; 2000];
@@ -338,6 +417,18 @@ impl HostSession {
                         display_revision = None;
                     }
                     Event::ChannelClose(id) if input_channel == Some(id) => { input_channel = None; }
+                    Event::ChannelOpen(id, label) if label == "mouse" && mouse_channel.is_none() => {
+                        mouse_channel = Some(id);
+                    }
+                    Event::ChannelClose(id) if mouse_channel == Some(id) => { mouse_channel = None; }
+                    Event::ChannelData(d) if mouse_channel == Some(d.id) && !d.binary => {
+                        // 只接受 mouse_move：高频光标位置允许丢帧/乱序，注入最新坐标即可。
+                        if let Ok(ev) = serde_json::from_slice::<InputEvent>(&d.data) {
+                            if matches!(ev, InputEvent::MouseMove { .. }) {
+                                input.send(ev);
+                            }
+                        }
+                    }
                     Event::ChannelOpen(id, label) if label == "files" && file_reply_tx.is_some() => {
                         file_channel = Some(id);
                         let (tx, mut rx) = mpsc::channel::<(bool, Vec<u8>)>(4);
@@ -369,7 +460,7 @@ impl HostSession {
                     }
                     Event::ChannelData(d) if input_channel == Some(d.id) && !d.binary => {
                         if let Ok(ev) = serde_json::from_slice::<InputEvent>(&d.data) {
-                            input.apply(&ev);
+                            input.send(ev);
                         } else if let Ok(MediaCommand::Quality { quality: q }) = serde_json::from_slice(&d.data) {
                             let value = match q {
                                 VideoQuality::Smooth => 0,
@@ -499,6 +590,8 @@ impl HostSession {
                 }
             }
         }
+        // 确定性排空输入队列并 join worker：run() 返回后调用方即可断言全部输入已注入。
+        input.shutdown();
         Ok(())
     }
 

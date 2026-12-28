@@ -4,6 +4,10 @@
 //! 关键运行时修正：硬件 MFT 首帧 ProcessOutput 返回 MF_E_TRANSFORM_STREAM_CHANGE，
 //! 需从 GetOutputAvailableType 重新协商输出类型，然后回事件循环等下一个 HaveOutput
 //! （异步 MFT 不能立即重试 ProcessOutput，否则 E_UNEXPECTED）。
+
+// Windows 专用示例：整体放入门控模块，非 Windows 平台由文件末尾的桩 main 接管。
+#[cfg(target_os = "windows")]
+mod windows_only {
 use windows::core::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
@@ -236,4 +240,15 @@ fn make_nv12(w: u32, h: u32) -> Vec<u8> {
         v[uv_off + i] = 128;
     }
     v
+}
+} // mod windows_only
+
+#[cfg(target_os = "windows")]
+fn main() {
+    windows_only::main().expect("mf_spike failed");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn main() {
+    eprintln!("mf_spike 仅支持 Windows（MediaFoundation）");
 }

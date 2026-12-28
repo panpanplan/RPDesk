@@ -5,9 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt"] }
+tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt", "io-util"] }
 turn = { workspace = true }
 webrtc-util = { workspace = true }
+async-trait = "0.1"
 thiserror = { workspace = true }
 rand = { workspace = true }
 str0m = { workspace = true }
