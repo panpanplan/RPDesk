@@ -66,6 +66,48 @@ fn disconnect(session: String, manager: State<Arc<Manager>>) {
     manager.disconnect(&session);
 }
 
+/// 创建（或聚焦已有的）独立远程会话窗口；连接参数暂存于 Manager，由会话页自行取走。
+#[tauri::command]
+fn open_session_window(
+    app: tauri::AppHandle,
+    manager: State<Arc<Manager>>,
+    target: String,
+    code: String,
+) -> Result<(), String> {
+    use tauri::WebviewUrl;
+    use tauri::webview::WebviewWindowBuilder;
+    if let Some(window) = app.get_webview_window("session") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return Err("会话窗口已打开".into());
+    }
+    manager.prepare_session_launch(target, code);
+    WebviewWindowBuilder::new(&app, "session", WebviewUrl::App("session.html".into()))
+        .title("RPDesk 远程会话")
+        .inner_size(1180.0, 760.0)
+        .min_inner_size(900.0, 600.0)
+        .resizable(true)
+        .build()
+        .map_err(|e| format!("创建会话窗口失败: {e}"))?;
+    Ok(())
+}
+
+/// 会话窗口启动时拉取一次性连接参数。
+#[tauri::command]
+fn take_session_launch(manager: State<Arc<Manager>>) -> Option<rtc::SessionLaunch> {
+    manager.take_session_launch()
+}
+
+/// 会话窗口内点击断开：先断开观看会话，再关闭窗口（关闭事件会幂等再清理一次）。
+#[tauri::command]
+fn close_session_window(app: tauri::AppHandle, manager: State<Arc<Manager>>) {
+    manager.session_window_closing();
+    if let Some(window) = app.get_webview_window("session") {
+        let _ = window.close();
+    }
+}
+
 #[tauri::command]
 fn read_clipboard_text() -> Result<String, String> {
     rd_core::clipboard::read_text()
@@ -151,15 +193,26 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+            match window.label() {
+                "main" => {
+                    // 主窗口关闭仅隐藏到托盘，保持信令与被控会话存活。
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
                 }
+                "session" => {
+                    // 会话窗口原生关闭：通知 Rust 断开观看会话并清理暂存参数（幂等）。
+                    if let tauri::WindowEvent::CloseRequested { .. } = event {
+                        window.state::<Arc<Manager>>().session_window_closing();
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
             get_identity, get_code, get_state, account_action, refresh_code, viewer_request, viewer_signal, viewer_candidate, ice_servers, disconnect,
+            open_session_window, take_session_launch, close_session_window,
             permissions::permission_status, permissions::open_permission_settings,
             settings::get_server_url, settings::save_server_url,
             settings::get_clipboard_receive, settings::save_clipboard_receive, read_clipboard_text,

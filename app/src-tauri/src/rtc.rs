@@ -40,6 +40,10 @@ struct Inner {
     active_host: Option<String>,
     viewer_code: HashMap<String, String>,
     pending_target_code: Option<String>,
+    // 独立会话窗口的启动参数（主窗口写入，会话窗口 take 走）。
+    session_launch: Option<SessionLaunch>,
+    // 本端作为主控观看者时已认证通过的会话 id，用于会话窗口关闭时精确断开。
+    viewer_session: Option<String>,
     auth_fails: u32,
     auth_window: Instant,
 }
@@ -93,6 +97,12 @@ struct ErrorPayload {
     code: String,
     message: String,
 }
+/// 主窗口发起连接后暂存的会话启动参数，由独立会话窗口加载时取走。
+#[derive(Clone, Serialize)]
+pub struct SessionLaunch {
+    pub target: String,
+    pub code: String,
+}
 
 fn ice_cfg_from_env() -> IceConfig {
     let stun = std::env::var("RD_STUN").ok();
@@ -124,6 +134,8 @@ impl Manager {
                 active_host: None,
                 viewer_code: HashMap::new(),
                 pending_target_code: None,
+                session_launch: None,
+                viewer_session: None,
                 auth_fails: 0,
                 auth_window: Instant::now(),
             })),
@@ -286,6 +298,8 @@ impl Manager {
         inner.host_authorized.clear();
         inner.viewer_code.clear();
         inner.pending_target_code = None;
+        inner.session_launch = None;
+        inner.viewer_session = None;
     }
 
     pub fn refresh_code(&self, app: &AppHandle) -> String {
@@ -303,6 +317,29 @@ impl Manager {
     pub fn viewer_request(&self, target: String, code: String) {
         self.inner.lock().unwrap().pending_target_code = Some(code);
         self.send(ClientMessage::Request { target });
+    }
+
+    /// 主窗口校验通过后暂存连接参数，随后创建会话窗口。
+    pub fn prepare_session_launch(&self, target: String, code: String) {
+        self.inner.lock().unwrap().session_launch = Some(SessionLaunch { target, code });
+    }
+
+    /// 会话窗口前端加载后取走启动参数（一次性）。
+    pub fn take_session_launch(&self) -> Option<SessionLaunch> {
+        self.inner.lock().unwrap().session_launch.take()
+    }
+
+    /// 会话窗口关闭（窗口按钮或原生关闭）时调用：幂等地断开观看会话并清理暂存参数。
+    pub fn session_window_closing(&self) {
+        let session = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.session_launch = None;
+            inner.pending_target_code = None;
+            inner.viewer_session.take()
+        };
+        if let Some(session) = session {
+            self.disconnect(&session);
+        }
     }
 
     pub fn viewer_signal(&self, session: String, sdp: String) {
@@ -386,7 +423,14 @@ impl Manager {
                 self.handle_auth(session, response);
             }
             ServerMessage::AuthResult { session, ok, reason } => {
-                self.inner.lock().unwrap().viewer_code.remove(&session);
+                let mut inner = self.inner.lock().unwrap();
+                inner.viewer_code.remove(&session);
+                if ok {
+                    inner.viewer_session = Some(session.clone());
+                } else if inner.viewer_session.as_deref() == Some(session.as_str()) {
+                    inner.viewer_session = None;
+                }
+                drop(inner);
                 let _ = app.emit("sig://auth_result", AuthResultPayload { session, ok, reason });
             }
             ServerMessage::Signal { session, payload } => match payload {
@@ -409,6 +453,11 @@ impl Manager {
             }
             ServerMessage::SessionClosed { session } => {
                 self.disconnect_local(&session);
+                let mut inner = self.inner.lock().unwrap();
+                if inner.viewer_session.as_deref() == Some(session.as_str()) {
+                    inner.viewer_session = None;
+                }
+                drop(inner);
                 let _ = app.emit("sig://closed", SessionPayload { session });
             }
             ServerMessage::HeartbeatAck => {}
