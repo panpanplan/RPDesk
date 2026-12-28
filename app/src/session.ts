@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./session.css";
-import { sendFile } from "./file-transfer";
+import { mountFileManager } from "./file-manager-panel";
 import { hasLocalChange, shouldApplyRemote } from "./clipboard-sync";
 import { formatId, classifyDecoder, lossPercent, formatJitter, authFailureMessage } from "./format";
 import { rememberPeer } from "./history";
@@ -29,10 +29,7 @@ const stateDot = $<HTMLSpanElement>("tb-state-dot");
 const muteButton = $<HTMLButtonElement>("mute");
 const muteLabel = $<HTMLSpanElement>("mute-label");
 const muteIcon = $<SVGUseElement>("mute-icon");
-const sendFileButton = $<HTMLButtonElement>("send-file");
-const cancelFileButton = $<HTMLButtonElement>("cancel-file");
-const filePicker = $<HTMLInputElement>("file-picker");
-const fileProgress = $<HTMLElement>("file-progress");
+const openFileManagerButton = $<HTMLButtonElement>("open-file-manager");
 const toolbar = $<HTMLDivElement>("session-toolbar");
 const collapseButton = $<HTMLButtonElement>("toolbar-collapse");
 const edgeTab = $<HTMLButtonElement>("toolbar-edge-tab");
@@ -90,7 +87,6 @@ let dc: RTCDataChannel | null = null;
 // 高频鼠标移动走独立的不可靠无序通道；未打开时回退到可靠的 input 通道。
 let mouseDc: RTCDataChannel | null = null;
 let fileChannel: RTCDataChannel | null = null;
-let fileAbort: AbortController | null = null;
 let currentSession: string | null = null;
 let remoteAudio: HTMLAudioElement | null = null;
 let audioMuted = false;
@@ -296,35 +292,13 @@ function handleHostMessage(channel: RTCDataChannel, data: unknown) {
   }
 }
 
-/* ---------------- 文件传输 ---------------- */
+/* ---------------- 双面板文件管理器 ---------------- */
 
-sendFileButton.addEventListener("click", () => filePicker.click());
-cancelFileButton.addEventListener("click", () => fileAbort?.abort());
-filePicker.addEventListener("change", async () => {
-  const file = filePicker.files?.[0];
-  filePicker.value = "";
-  const channel = fileChannel;
-  if (!file || channel?.readyState !== "open" || fileAbort) return;
-  const controller = new AbortController();
-  fileAbort = controller;
-  sendFileButton.disabled = true;
-  cancelFileButton.hidden = false;
-  fileProgress.textContent = "正在校验文件";
-  try {
-    await sendFile(channel, file, controller.signal, (received, total) => {
-      fileProgress.textContent = `已发送 ${Math.round(received / total * 100)}%`;
-    });
-    toast("文件传输完成");
-  } catch (error) { toast(String(error)); }
-  finally {
-    if (fileAbort === controller) {
-      fileAbort = null;
-      cancelFileButton.hidden = true;
-      fileProgress.textContent = "";
-      sendFileButton.disabled = fileChannel?.readyState !== "open";
-    }
-  }
+const fileManager = mountFileManager({
+  getChannel: () => fileChannel,
+  onToast: toast,
 });
+openFileManagerButton.addEventListener("click", () => fileManager.open());
 
 /* ---------------- 键鼠输入 ---------------- */
 
@@ -476,10 +450,20 @@ async function startViewer(session: string) {
   mouseDc = pc.createDataChannel("mouse", { ordered: false, maxRetransmits: 0 });
   const files = pc.createDataChannel("files");
   fileChannel = files;
-  files.onopen = () => { if (fileChannel === files) sendFileButton.disabled = false; };
-  files.onclose = () => {
-    if (fileChannel === files) { sendFileButton.disabled = true; fileAbort?.abort(); }
+  files.onopen = () => {
+    if (fileChannel === files) {
+      openFileManagerButton.disabled = false;
+      fileManager.setChannelOpen(true);
+    }
   };
+  files.onclose = () => {
+    if (fileChannel === files) {
+      openFileManagerButton.disabled = true;
+      fileManager.setChannelOpen(false);
+    }
+  };
+  // 所有文件通道消息（JSON 控制/回复 + 下载二进制块）交给面板客户端统一路由。
+  files.onmessage = (event) => fileManager.handleRaw(event.data);
   sessionQuality.value = qualities.includes(localStorage.getItem("defaultQuality") ?? "")
     ? localStorage.getItem("defaultQuality")!
     : "balanced";
@@ -541,9 +525,9 @@ function teardown(endedMessage?: string) {
   sessionDisplayLabel.hidden = true;
   sessionDisplay.disabled = false;
   sessionDisplay.replaceChildren();
-  fileAbort?.abort();
+  fileManager.dispose();
   fileChannel = null;
-  sendFileButton.disabled = true;
+  openFileManagerButton.disabled = true;
   pc?.close();
   pc = null;
   dc = null;

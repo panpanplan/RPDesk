@@ -185,12 +185,17 @@ async fn loopback_media_and_input() {
     assert!(recorded.events.iter().any(|e| matches!(e, InputEvent::Key { code, .. } if code == "KeyA")));
 }
 
-#[tokio::test]
-async fn loopback_file_transfer() {
-    use rd_protocol::file_transfer::{FileReply, FileRequest};
-    use sha2::{Digest, Sha256};
-
+/// 建立 files 通道 loopback 的公共样板，返回 (host_task, viewer, socket, cid, stop, directory)。
+async fn setup_file_loopback() -> (
+    tokio::task::JoinHandle<Result<(), String>>,
+    Rtc,
+    UdpSocket,
+    str0m::channel::ChannelId,
+    Arc<AtomicBool>,
+    std::path::PathBuf,
+) {
     let directory = std::env::temp_dir().join(format!("rpdesk-loopback-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut viewer = Rtc::new(Instant::now());
     viewer.add_local_candidate(Candidate::host(socket.local_addr().unwrap(), "udp").unwrap());
@@ -211,29 +216,56 @@ async fn loopback_file_transfer() {
         host.run(Arc::new(Mutex::new(RecordingInjector::default())), host_stop,
             Arc::new(std::sync::atomic::AtomicU32::new(1_000_000)),
             Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicU32::new(1)),
-            (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await
+            (500_000, 4_000_000), cand_rx, audio_rx, video_rx)
+            .await
+            .map_err(|error| error.to_string())
     });
+    (host_task, viewer, socket, cid, stop, directory)
+}
+
+#[tokio::test]
+async fn loopback_file_upload() {
+    use rd_protocol::file_transfer::{FileReply, FileRequest};
+    use sha2::{Digest, Sha256};
+
+    let (host_task, mut viewer, socket, cid, stop, directory) = setup_file_loopback().await;
+    let parent = directory.to_string_lossy().into_owned();
     let completed = tokio::task::spawn_blocking(move || {
         let data = b"file transfer test";
-        let start = FileRequest::Start { name: "test.txt".into(), size: data.len() as u64,
-            sha256: hex::encode(Sha256::digest(data)) };
+        let begin = FileRequest::BeginUpload {
+            req_id: 1,
+            parent,
+            name: "test.txt".into(),
+            size: data.len() as u64,
+            sha256: hex::encode(Sha256::digest(data)),
+            overwrite: false,
+        };
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut buf = vec![0; 2000];
+        let mut sent_data = false;
+        let mut ended = false;
         while Instant::now() < deadline {
             for event in drive(&mut viewer, &socket, &mut buf) {
                 match event {
                     Event::ChannelOpen(id, _) if id == cid => {
-                        assert!(viewer.channel(cid).unwrap().write(false, &serde_json::to_vec(&start).unwrap()).unwrap());
+                        viewer.channel(cid).unwrap()
+                            .write(false, &serde_json::to_vec(&begin).unwrap()).unwrap();
                     }
-                    Event::ChannelData(message) if message.id == cid => {
+                    Event::ChannelData(message) if message.id == cid && !message.binary => {
                         match serde_json::from_slice::<FileReply>(&message.data).unwrap() {
-                            FileReply::Ack { received: 0 } => { assert!(viewer.channel(cid).unwrap().write(true, data).unwrap()); }
-                            FileReply::Ack { received } if received == data.len() as u64 => {
-                                assert!(viewer.channel(cid).unwrap().write(false, &serde_json::to_vec(&FileRequest::Finish).unwrap()).unwrap());
+                            FileReply::OperationOk { req_id: 1, .. } if !sent_data => {
+                                sent_data = true;
+                                viewer.channel(cid).unwrap().write(true, data).unwrap();
                             }
-                            FileReply::Complete => return true,
-                            FileReply::Error { message } => panic!("transfer failed: {message}"),
-                            _ => panic!("unexpected reply"),
+                            FileReply::Ack { received } if received == data.len() as u64 && !ended => {
+                                ended = true;
+                                let end = FileRequest::EndUpload { req_id: 1 };
+                                viewer.channel(cid).unwrap()
+                                    .write(false, &serde_json::to_vec(&end).unwrap()).unwrap();
+                            }
+                            FileReply::OperationOk { req_id: 1, .. } => return true,
+                            FileReply::Error { message, .. } => panic!("upload failed: {message}"),
+                            _ => {}
                         }
                     }
                     _ => {}
@@ -244,8 +276,72 @@ async fn loopback_file_transfer() {
     }).await.unwrap();
     stop.store(true, Ordering::Relaxed);
     host_task.await.unwrap().unwrap();
-    assert!(completed, "file transfer timed out");
+    assert!(completed, "file upload timed out");
     assert_eq!(std::fs::read(directory.join("test.txt")).unwrap(), b"file transfer test");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn loopback_file_download() {
+    use rd_protocol::file_transfer::{FileReply, FileRequest};
+    use sha2::{Digest, Sha256};
+
+    let (host_task, mut viewer, socket, cid, stop, directory) = setup_file_loopback().await;
+    let payload = b"download loopback payload ".repeat(4000); // ~104 KB，跨多个 32KB 块。
+    let source = directory.join("source.bin");
+    std::fs::write(&source, &payload).unwrap();
+    let expected_hash = hex::encode(Sha256::digest(&payload));
+
+    let completed = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut buf = vec![0; 2000];
+        let mut started = false;
+        let mut received: u64 = 0;
+        let mut assembled: Vec<u8> = Vec::with_capacity(payload.len());
+        while Instant::now() < deadline {
+            for event in drive(&mut viewer, &socket, &mut buf) {
+                match event {
+                    Event::ChannelOpen(id, _) if id == cid => {
+                        let request = FileRequest::BeginDownload {
+                            req_id: 2,
+                            path: source.to_string_lossy().into_owned(),
+                        };
+                        viewer.channel(cid).unwrap()
+                            .write(false, &serde_json::to_vec(&request).unwrap()).unwrap();
+                    }
+                    Event::ChannelData(message) if message.id == cid => {
+                        if message.binary {
+                            assembled.extend_from_slice(&message.data);
+                            received += message.data.len() as u64;
+                            let ack = FileRequest::Ack { received };
+                            viewer.channel(cid).unwrap()
+                                .write(false, &serde_json::to_vec(&ack).unwrap()).unwrap();
+                        } else {
+                            match serde_json::from_slice::<FileReply>(&message.data).unwrap() {
+                                FileReply::DownloadStarted { req_id: 2, size, .. } => {
+                                    assert_eq!(size, payload.len() as u64);
+                                    started = true;
+                                }
+                                FileReply::DownloadCompleted { req_id: 2, sha256 } => {
+                                    assert!(started, "completed before started");
+                                    assert_eq!(sha256, expected_hash);
+                                    assert_eq!(assembled, payload);
+                                    return true;
+                                }
+                                FileReply::Error { message, .. } => panic!("download failed: {message}"),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }).await.unwrap();
+    stop.store(true, Ordering::Relaxed);
+    host_task.await.unwrap().unwrap();
+    assert!(completed, "file download timed out");
     std::fs::remove_dir_all(directory).unwrap();
 }
 

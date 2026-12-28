@@ -21,6 +21,15 @@
       <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
       <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
       <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/><path d="M7 6.5h.01M10 6.5h.01"/></symbol>
+      <symbol id="i-fm-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+      <symbol id="i-fm-folder-plus" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v5m-2.5-2.5h5"/></symbol>
+      <symbol id="i-fm-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></symbol>
+      <symbol id="i-fm-home" viewBox="0 0 24 24"><path d="m3 11 9-8 9 8"/><path d="M5 10v10h14V10"/><path d="M9 20v-6h6v6"/></symbol>
+      <symbol id="i-fm-up" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+      <symbol id="i-fm-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14-5.3L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14 5.3L20 16"/><path d="M20 20v-4h-4"/></symbol>
+      <symbol id="i-fm-external" viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></symbol>
+      <symbol id="i-fm-upload" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></symbol>
+      <symbol id="i-fm-download" viewBox="0 0 24 24"><path d="M12 4v12m-5-5 5 5 5-5"/><path d="M4 19h16"/></symbol>
     </svg>
 
     <div id="session-stage" class="session-stage" hidden>
@@ -68,13 +77,10 @@
         </div>
 
         <div class="tb-cluster">
-          <button id="send-file" class="tb-button" type="button" disabled title="发送文件到远程（≤32 MiB）">
+          <button id="open-file-manager" class="tb-button" type="button" disabled title="双向文件传输：浏览本机与远程目录、选择保存位置">
             <svg class="tb-icon" aria-hidden="true"><use href="#i-file"/></svg>
-            <span>发送文件</span>
+            <span>文件传输</span>
           </button>
-          <input id="file-picker" type="file" hidden />
-          <button id="cancel-file" class="tb-button tb-warn" type="button" hidden>取消传输</button>
-          <span id="file-progress" class="tb-progress" role="status"></span>
         </div>
 
         <div class="tb-cluster tb-cluster-end">
@@ -116,6 +122,8 @@
         </div>
       </div>
     </div>
+
+    <div id="file-manager-overlay" class="fm-overlay" hidden></div>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <script type="module" src="/src/session.ts"></script>

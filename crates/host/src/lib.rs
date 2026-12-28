@@ -387,7 +387,7 @@ impl HostSession {
         let mut last_clipboard = None::<Instant>;
         let mut last_clipboard_read = None::<Instant>;
         let mut display_revision = None;
-        let (file_reply_tx, mut file_reply_rx) = mpsc::channel::<rd_protocol::file_transfer::FileReply>(4);
+        let (file_reply_tx, mut file_reply_rx) = mpsc::channel::<file_transfer::FileOutbound>(4);
         let mut file_reply_tx = Some(file_reply_tx);
         let mut file_channel = None;
         let mut input_channel = None;
@@ -436,10 +436,11 @@ impl HostSession {
                         let replies = file_reply_tx.take().unwrap();
                         let directory = self.file_directory.clone();
                         tokio::task::spawn_blocking(move || {
-                            let mut receiver = file_transfer::Receiver::new(directory);
+                            let mut session = file_transfer::FileSession::new(directory);
                             while let Some((binary, data)) = rx.blocking_recv() {
-                                let reply = receiver.receive(binary, &data);
-                                if replies.blocking_send(reply).is_err() { break; }
+                                for outbound in session.handle(binary, &data) {
+                                    if replies.blocking_send(outbound).is_err() { return; }
+                                }
                             }
                         });
                     }
@@ -451,7 +452,7 @@ impl HostSession {
                         let limit = if d.binary { rd_protocol::file_transfer::FILE_CHUNK_BYTES } else { 4096 };
                         if d.data.len() > limit || file_tx.as_ref().is_none_or(|tx| tx.try_send((d.binary, d.data)).is_err()) {
                             if let Some(mut channel) = self.rtc.channel(d.id) {
-                                let reply = rd_protocol::file_transfer::FileReply::Error { message: "传输队列已满或请求过大".into() };
+                                let reply = rd_protocol::file_transfer::FileReply::error("传输队列已满或请求过大");
                                 let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
                             }
                             file_tx = None;
@@ -558,9 +559,16 @@ impl HostSession {
                             let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
                         }
                     }
-                    Some(reply) = file_reply_rx.recv() => {
+                    Some(outbound) = file_reply_rx.recv() => {
                         if let Some(mut channel) = file_channel.and_then(|id| self.rtc.channel(id)) {
-                            let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
+                            match outbound {
+                                file_transfer::FileOutbound::Json(reply) => {
+                                    let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
+                                }
+                                file_transfer::FileOutbound::Chunk(bytes) => {
+                                    let _ = channel.write(true, &bytes);
+                                }
+                            }
                         }
                     }
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
@@ -577,9 +585,16 @@ impl HostSession {
                             let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
                         }
                     }
-                    Some(reply) = file_reply_rx.recv() => {
+                    Some(outbound) = file_reply_rx.recv() => {
                         if let Some(mut channel) = file_channel.and_then(|id| self.rtc.channel(id)) {
-                            let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
+                            match outbound {
+                                file_transfer::FileOutbound::Json(reply) => {
+                                    let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
+                                }
+                                file_transfer::FileOutbound::Chunk(bytes) => {
+                                    let _ = channel.write(true, &bytes);
+                                }
+                            }
                         }
                     }
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }

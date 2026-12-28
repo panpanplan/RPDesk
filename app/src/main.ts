@@ -270,6 +270,13 @@ fileReceive.addEventListener("change", async () => {
     fileStatus.textContent = String(error);
   } finally { fileReceive.disabled = false; }
 });
+$<HTMLButtonElement>("open-receive-dir").addEventListener("click", async () => {
+  try {
+    await invoke("local_reveal", { path: null });
+  } catch (error) {
+    fileStatus.textContent = `打开接收目录失败：${String(error)}`;
+  }
+});
 
 /* ---------------- 设置：固定密码 / 无人值守 ---------------- */
 

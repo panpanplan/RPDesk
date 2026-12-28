@@ -6,6 +6,7 @@ mod settings;
 mod autostart;
 mod fixed_access;
 mod audit;
+mod local_files;
 
 use std::sync::Arc;
 use rtc::Manager;
@@ -159,6 +160,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::Builder::new().app_name("RPDesk").build())
         .manage(manager)
+        .manage(local_files::LocalFileState::new())
         .setup(move |app| {
             if !instance::acquire(app)? {
                 app.handle().exit(0);
@@ -220,6 +222,10 @@ pub fn run() {
             settings::get_remote_display_switch, settings::save_remote_display_switch,
             settings::get_same_account_free, settings::save_same_account_free,
             settings::get_file_receive, settings::save_file_receive,
+            local_files::local_list_dir, local_files::local_mkdir, local_files::local_reveal,
+            local_files::local_hash_file, local_files::local_open_read, local_files::local_read_chunk,
+            local_files::local_close_read, local_files::local_open_write, local_files::local_write_chunk,
+            local_files::local_finish_write, local_files::local_cancel_write,
             settings::get_displays, settings::save_display,
             get_fixed_access, set_fixed_access, copy_fixed_secret,
             get_access_log, rotate_fixed_access,

@@ -215,8 +215,11 @@
                     </div>
                     <p id="clipboard-status" class="feedback settings-inline-status" role="status">剪贴板选项下次会话生效。</p>
                     <div class="setting-row">
-                      <div class="setting-meta"><label for="file-receive">允许远程发送文件</label><small>接收的文件保存在本机数据目录的 received-files 中。</small></div>
+                      <div class="setting-meta"><label for="file-receive">允许远程文件管理与双向传输</label><small>开启后，信任的控制端可浏览本机整个用户主目录、选择保存位置并双向传输文件；默认接收目录为数据目录下的 received-files。仅对信任的控制端开启。</small></div>
                       <label class="switch setting-control"><input id="file-receive" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <div class="setting-actions">
+                      <button id="open-receive-dir" class="secondary-button" type="button">打开接收目录</button>
                     </div>
                     <p id="file-status" class="feedback settings-inline-status" role="status"></p>
 
