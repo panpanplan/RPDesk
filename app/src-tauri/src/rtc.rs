@@ -533,14 +533,13 @@ impl Manager {
                 let _ = app2.emit("host://active", SessionPayload { session: session.clone() });
                 // 视频线程：捕获器/编码器线程内创建（!Send 独占），BWE/关键帧经共享原子。
                 let (video_tx, video_rx) = mpsc::channel(4); // bounded 满丢帧
-                let bitrate = Arc::new(std::sync::atomic::AtomicU32::new(2_000_000));
+                // 屏幕内容起步 4Mbps；运行期由 str0m BWE 在 1–8Mbps 区间回写（见 host.run）。
+                let bitrate = Arc::new(std::sync::atomic::AtomicU32::new(4_000_000));
                 let keyframe = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let quality = Arc::new(std::sync::atomic::AtomicU32::new(1));
                 let v_quality = quality.clone();
                 let v_stop = stop.clone(); let v_bit = bitrate.clone(); let v_key = keyframe.clone();
                 std::thread::spawn(move || {
-                    #[cfg(windows)]
-                    let target = (1920u32, 1080u32);
                     let capture = match rd_core::capture::SwitchingCapture::new(display, v_key.clone()) {
                         Ok(capture) => capture,
                         Err(error) => {
@@ -549,19 +548,24 @@ impl Manager {
                         }
                     };
                     let capture = rd_core::capture::QualityCapture::new(capture, v_quality.clone());
-                    // 编码器：MF 硬编优先（事件循环），openh264 软编兜底（fps 拉接口）
+                    // Windows：MF 硬编优先，循环内随画质/分辨率重建编码器；仅当 MF 初始不可用
+                    // 或发生致命错误返回时，才在同线程用 OpenH264 软编兜底（fps 拉接口）。
                     #[cfg(windows)]
                     let capture = {
                         let mut capture = capture;
-                        if let Ok(enc) = rd_core::hwenc::MfEncoder::new(target.0, target.1, 30, v_bit.load(Ordering::Relaxed)) {
-                            capture = rd_core::video::run_mf_video_loop(
-                                capture, enc, v_stop.clone(), v_bit.clone(), v_key.clone(), video_tx.clone(), v_quality.clone(),
-                            );
-                            if v_stop.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            eprintln!("MF video path ended; switching to software encoding");
+                        capture = rd_core::video::run_mf_video_loop(
+                            capture,
+                            v_stop.clone(),
+                            30,
+                            v_bit.clone(),
+                            v_key.clone(),
+                            video_tx.clone(),
+                            v_quality.clone(),
+                        );
+                        if v_stop.load(Ordering::Relaxed) {
+                            return;
                         }
+                        eprintln!("[video] MF path ended; switching to OpenH264 software encoding");
                         capture
                     };
                     let enc = match rd_core::encode::OpenH264Encoder::new(v_bit.load(Ordering::Relaxed), 30) {
@@ -595,7 +599,7 @@ impl Manager {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 });
-                if let Err(e) = host.run(injector, stop.clone(), bitrate, keyframe, quality, (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await {
+                if let Err(e) = host.run(injector, stop.clone(), bitrate, keyframe, quality, (1_000_000, 8_000_000), cand_rx, audio_rx, video_rx).await {
                     eprintln!("host run ended: {e}");
                 }
                 stop.store(true, Ordering::Relaxed);
