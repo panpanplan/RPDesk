@@ -15,180 +15,288 @@
       <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
       <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"/></symbol>
       <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 5-4 8-8 10-4-2-8-5-8-10V6z"/><path d="m9 12 2 2 4-5"/></symbol>
-      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
       <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5"/><path d="M12 7v5l3 2"/></symbol>
+      <symbol id="i-devices" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="11" rx="2"/><path d="M2 19h11"/><rect x="17" y="9" width="5" height="11" rx="1.5"/></symbol>
+      <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h10m4 0h2M4 12h4m4 0h8M4 18h13m4 0h-1"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="19" cy="18" r="2"/></symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/><circle cx="12" cy="15.5" r="1.4"/></symbol>
+      <symbol id="i-display" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
+      <symbol id="i-network" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 2.5 15.4 0 18M12 3c-2.5 2.6-2.5 15.4 0 18"/></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></symbol>
     </svg>
+
     <div class="app-shell">
-      <header class="app-header">
+      <aside class="side-rail">
         <div class="brand">
           <div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 36 36"><rect x="5" y="8" width="21" height="15" rx="3"/><rect x="12" y="14" width="19" height="14" rx="3"/><path d="M18 21h7m-3-3 3 3-3 3"/></svg></div>
-          <div><div class="brand-name">RPDesk</div><div class="brand-caption">远程桌面</div></div>
+          <div class="brand-text"><div class="brand-name">RPDesk</div><div class="brand-caption">远程桌面</div></div>
         </div>
-        <div class="header-actions">
+        <nav class="rail-nav" aria-label="主导航">
+          <button id="nav-connect" class="rail-item active" type="button" aria-pressed="true">
+            <svg class="icon"><use href="#i-connect"/></svg><span>远程桌面</span>
+          </button>
+          <button id="nav-devices" class="rail-item" type="button" aria-pressed="false">
+            <svg class="icon"><use href="#i-devices"/></svg><span>账号与设备</span>
+          </button>
+          <button id="nav-settings" class="rail-item" type="button" aria-pressed="false">
+            <svg class="icon"><use href="#i-settings"/></svg><span>设置</span>
+          </button>
+        </nav>
+        <div class="rail-footer">
           <div id="conn" class="connection-pill" role="status">离线</div>
-          <button id="open-settings" class="icon-button settings-button" title="设置" aria-label="打开设置"><svg class="icon"><use href="#i-settings"/></svg></button>
         </div>
-      </header>
-      <main>
-        <div id="home">
-          <div class="page-heading"><div class="eyebrow">工作台</div><h1>远程桌面</h1><p>连接远程设备，或分享本机信息以接受控制。</p></div>
-          <section id="permissions" class="permission-banner" hidden>
-            <svg class="icon"><use href="#i-shield"/></svg>
-            <div><strong>需要 macOS 权限</strong><p>被控时需要屏幕录制和辅助功能权限。</p>
-              <div class="banner-actions"><button id="screen-permission" class="text-button">屏幕录制设置</button><button id="accessibility-permission" class="text-button">辅助功能设置</button><button id="check-permissions" class="text-button">重新检查</button></div>
-            </div>
-          </section>
-          <nav class="workspace-nav" aria-label="工作台导航">
-            <button id="nav-connect" class="workspace-tab active" type="button" aria-pressed="true"><svg class="icon"><use href="#i-connect"/></svg>远程连接</button>
-            <button id="nav-devices" class="workspace-tab" type="button" aria-pressed="false"><svg class="icon"><use href="#i-monitor"/></svg>账号与设备</button>
-          </nav>
-          <div id="connect-view" class="workspace-grid">
-            <section class="device-card card">
-              <div class="device-art" aria-hidden="true">
-                <svg viewBox="0 0 360 150" preserveAspectRatio="xMidYMid meet">
-                  <defs>
-                    <linearGradient id="art-bg" x2="1" y2="1"><stop stop-color="#e6efff"/><stop offset="1" stop-color="#c9dcff"/></linearGradient>
-                    <linearGradient id="art-screen" x2="1" y2="1"><stop stop-color="#4a7fff"/><stop offset="1" stop-color="#184bc8"/></linearGradient>
-                  </defs>
-                  <rect width="360" height="150" fill="url(#art-bg)"/>
-                  <path d="M-20 125Q65 23 148 55T370 23M-10 145Q80 40 159 74T375 47" fill="none" stroke="#a9c5ff" stroke-width="1.2"/>
-                  <circle cx="49" cy="43" r="4" fill="#91b4ff"/><circle cx="306" cy="98" r="5" fill="#99baff"/>
-                  <path d="M65 94h18m-9-9v18M286 31h12m-6-6v12" stroke="#8caef9" stroke-width="2" stroke-linecap="round"/>
-                  <ellipse cx="180" cy="137" rx="82" ry="6" fill="#9cb9ef" opacity=".5"/>
-                  <path d="M166 108h28l4 21h-36z" fill="#3466c9"/><rect x="147" y="128" width="66" height="6" rx="3" fill="#2856b5"/>
-                  <rect x="99" y="18" width="162" height="99" rx="10" fill="#244b9d"/>
-                  <rect x="105" y="24" width="150" height="81" rx="5" fill="url(#art-screen)"/>
-                  <path d="M105 85q38-49 73-24t77-17v61H105z" fill="#6498ff" opacity=".65"/>
-                  <path d="M105 94q38-26 78-13t72-14v38H105z" fill="#87adff" opacity=".6"/>
-                  <circle cx="180" cy="111" r="2" fill="#b7ceff"/>
-                  <rect x="216" y="39" width="60" height="35" rx="6" fill="#fff" opacity=".95"/>
-                  <path d="M226 50h21m-21 8h36m-36 7h24" stroke="#7ea3f6" stroke-width="3" stroke-linecap="round"/>
-                </svg>
+      </aside>
+
+      <div class="main-column">
+        <main>
+          <div id="home">
+            <div id="connect-view">
+              <div class="page-heading">
+                <div class="eyebrow">工作台</div>
+                <h1>远程桌面</h1>
+                <p>连接远程设备，或分享本机信息以接受控制。连接成功后将在独立窗口中开启会话。</p>
               </div>
-              <div class="device-content">
-                <div class="section-title"><span class="section-icon"><svg class="icon"><use href="#i-monitor"/></svg></span><h2>本机桌面</h2></div>
-                <p class="section-description">将识别码和验证码提供给可信的连接方。</p>
-                <div class="credential">
-                  <div class="field-caption">本机识别码</div>
-                  <div class="credential-row"><strong id="myid">—</strong><button id="copy-id" class="small-icon" title="复制识别码" aria-label="复制识别码"><svg class="icon"><use href="#i-copy"/></svg></button></div>
+              <section id="permissions" class="permission-banner" hidden>
+                <svg class="icon"><use href="#i-shield"/></svg>
+                <div><strong>需要 macOS 权限</strong><p>被控时需要屏幕录制和辅助功能权限。</p>
+                  <div class="banner-actions"><button id="screen-permission" class="text-button" type="button">屏幕录制设置</button><button id="accessibility-permission" class="text-button" type="button">辅助功能设置</button><button id="check-permissions" class="text-button" type="button">重新检查</button></div>
                 </div>
-                <div class="credential">
-                  <div class="field-caption">一次性验证码</div>
-                  <div class="credential-row"><strong id="code">—</strong><div class="inline-actions">
-                    <button id="copy-code" class="small-icon" title="复制验证码" aria-label="复制验证码"><svg class="icon"><use href="#i-copy"/></svg></button>
-                    <button id="refresh" class="small-icon" title="刷新验证码" aria-label="刷新验证码"><svg class="icon"><use href="#i-refresh"/></svg></button>
-                  </div></div>
+              </section>
+              <div class="workspace-grid">
+                <section class="device-card card">
+                  <div class="device-art" aria-hidden="true">
+                    <svg viewBox="0 0 360 150" preserveAspectRatio="xMidYMid meet">
+                      <defs>
+                        <linearGradient id="art-bg" x2="1" y2="1"><stop stop-color="#e6efff"/><stop offset="1" stop-color="#c9dcff"/></linearGradient>
+                        <linearGradient id="art-screen" x2="1" y2="1"><stop stop-color="#4a7fff"/><stop offset="1" stop-color="#184bc8"/></linearGradient>
+                      </defs>
+                      <rect width="360" height="150" fill="url(#art-bg)"/>
+                      <path d="M-20 125Q65 23 148 55T370 23M-10 145Q80 40 159 74T375 47" fill="none" stroke="#a9c5ff" stroke-width="1.2"/>
+                      <circle cx="49" cy="43" r="4" fill="#91b4ff"/><circle cx="306" cy="98" r="5" fill="#99baff"/>
+                      <path d="M65 94h18m-9-9v18M286 31h12m-6-6v12" stroke="#8caef9" stroke-width="2" stroke-linecap="round"/>
+                      <ellipse cx="180" cy="137" rx="82" ry="6" fill="#9cb9ef" opacity=".5"/>
+                      <path d="M166 108h28l4 21h-36z" fill="#3466c9"/><rect x="147" y="128" width="66" height="6" rx="3" fill="#2856b5"/>
+                      <rect x="99" y="18" width="162" height="99" rx="10" fill="#244b9d"/>
+                      <rect x="105" y="24" width="150" height="81" rx="5" fill="url(#art-screen)"/>
+                      <path d="M105 85q38-49 73-24t77-17v61H105z" fill="#6498ff" opacity=".65"/>
+                      <path d="M105 94q38-26 78-13t72-14v38H105z" fill="#87adff" opacity=".6"/>
+                      <circle cx="180" cy="111" r="2" fill="#b7ceff"/>
+                      <rect x="216" y="39" width="60" height="35" rx="6" fill="#fff" opacity=".95"/>
+                      <path d="M226 50h21m-21 8h36m-36 7h24" stroke="#7ea3f6" stroke-width="3" stroke-linecap="round"/>
+                    </svg>
+                  </div>
+                  <div class="device-content">
+                    <div class="section-title"><span class="section-icon"><svg class="icon"><use href="#i-monitor"/></svg></span><h2>本机桌面</h2></div>
+                    <p class="section-description">将识别码和验证码提供给可信的连接方。</p>
+                    <div class="credential">
+                      <div class="field-caption">本机识别码</div>
+                      <div class="credential-row"><strong id="myid">—</strong><button id="copy-id" class="small-icon" type="button" title="复制识别码" aria-label="复制识别码"><svg class="icon"><use href="#i-copy"/></svg></button></div>
+                    </div>
+                    <div class="credential">
+                      <div class="field-caption">一次性验证码</div>
+                      <div class="credential-row"><strong id="code">—</strong><div class="inline-actions">
+                        <button id="copy-code" class="small-icon" type="button" title="复制验证码" aria-label="复制验证码"><svg class="icon"><use href="#i-copy"/></svg></button>
+                        <button id="refresh" class="small-icon" type="button" title="刷新验证码" aria-label="刷新验证码"><svg class="icon"><use href="#i-refresh"/></svg></button>
+                      </div></div>
+                    </div>
+                    <div class="host-state"><span class="state-dot"></span><span id="hoststatus">等待连接</span></div>
+                  </div>
+                </section>
+                <div class="right-column">
+                  <section class="connect-card card">
+                    <div class="section-title"><span class="section-icon"><svg class="icon"><use href="#i-connect"/></svg></span><h2>控制远程桌面</h2></div>
+                    <p class="section-description">输入对方的识别码和验证码，连接将在独立窗口打开。</p>
+                    <form id="connect-form">
+                      <label for="target">远程识别码</label>
+                      <input id="target" placeholder="输入 9 位识别码" inputmode="numeric" autocomplete="off" maxlength="11" />
+                      <label for="remotecode">验证码或固定密码</label>
+                      <input id="remotecode" placeholder="6 位验证码或 32 位固定密码" autocomplete="off" maxlength="32" type="password" />
+                      <button id="connect" class="primary-button" type="submit">连接桌面 <svg class="icon"><use href="#i-connect"/></svg></button>
+                    </form>
+                    <div id="viewerstatus" class="feedback" role="status" aria-live="polite"></div>
+                  </section>
+                  <section class="history-card card">
+                    <div class="history-heading"><h2>连接记录</h2><span id="history-count" class="count"></span></div>
+                    <div class="tabs" role="tablist" aria-label="连接记录分类">
+                      <button id="recent-tab" class="tab active" type="button" role="tab" aria-selected="true"><svg class="icon"><use href="#i-clock"/></svg>最近连接</button>
+                      <button id="favorite-tab" class="tab" type="button" role="tab" aria-selected="false"><svg class="icon"><use href="#i-star"/></svg>收藏</button>
+                    </div>
+                    <div id="history-list" class="history-list" role="tabpanel"></div>
+                  </section>
                 </div>
-                <div class="host-state"><span class="state-dot"></span><span id="hoststatus">等待连接</span></div>
+              </div>
+            </div>
+
+            <section id="account-view" class="account-view" hidden>
+              <div class="account-card card">
+                <div class="account-heading">
+                  <div><div class="eyebrow">账号管理</div><h2>账号与设备</h2></div>
+                  <span id="account-user" class="account-badge">未登录</span>
+                </div>
+                <p class="section-description">登录后绑定本机，在设备列表中管理和连接可信设备。</p>
+                <form id="account-form" class="account-form">
+                  <div class="account-field"><label for="account-name">账号</label>
+                    <input id="account-name" autocomplete="username" minlength="3" maxlength="32" required placeholder="输入账号名" /></div>
+                  <div class="account-field"><label for="account-password">密码</label>
+                    <input id="account-password" type="password" autocomplete="current-password" maxlength="128" required placeholder="注册密码至少 12 字节" /></div>
+                  <div class="settings-save"><button class="primary-button" type="submit" value="login">登录</button><button class="secondary-button" type="submit" value="register">注册账号</button></div>
+                </form>
+                <div id="account-panel" hidden>
+                  <form id="link-form" class="link-form">
+                    <div class="account-field"><label for="device-name">本机名称</label>
+                      <input id="device-name" maxlength="64" value="本机" required /></div>
+                    <button class="secondary-button" type="submit">绑定本机</button>
+                  </form>
+                  <div class="device-list-heading">
+                    <div><h3>设备列表 <span id="device-count" class="count">0</span></h3><p>选择在线设备后输入验证码即可连接。</p></div>
+                    <div class="settings-save account-actions"><button id="refresh-devices" class="secondary-button" type="button"><svg class="icon"><use href="#i-refresh"/></svg>刷新</button><button id="account-logout" class="secondary-button" type="button">退出登录</button></div>
+                  </div>
+                  <label class="device-search-label" for="device-search">筛选设备</label>
+                  <input id="device-search" type="search" placeholder="按名称或识别码搜索" />
+                  <div id="account-devices" class="account-devices"></div>
+                </div>
+                <div id="account-status" class="feedback" role="status" aria-live="polite"></div>
               </div>
             </section>
-            <div class="right-column">
-              <section class="connect-card card">
-                <div class="section-title"><span class="section-icon"><svg class="icon"><use href="#i-connect"/></svg></span><h2>控制远程桌面</h2></div>
-                <p class="section-description">输入对方的识别码和验证码发起连接。</p>
-                <form id="connect-form">
-                  <label for="target">远程识别码</label>
-                  <input id="target" placeholder="输入 9 位识别码" inputmode="numeric" autocomplete="off" maxlength="11" />
-                  <label for="remotecode">验证码或固定密码</label>
-                  <input id="remotecode" placeholder="6 位验证码或 32 位固定密码" autocomplete="off" maxlength="32" type="password" />
-                  <button id="connect" class="primary-button" type="submit">连接桌面 <svg class="icon"><use href="#i-connect"/></svg></button>
-                </form>
-                <div id="viewerstatus" class="feedback" role="status" aria-live="polite"></div>
-              </section>
-              <section class="history-card card">
-                <div class="history-heading"><h2>连接记录</h2><span id="history-count" class="count"></span></div>
-                <div class="tabs" role="tablist" aria-label="连接记录分类">
-                  <button id="recent-tab" class="tab active" role="tab" aria-selected="true"><svg class="icon"><use href="#i-clock"/></svg>最近连接</button>
-                  <button id="favorite-tab" class="tab" role="tab" aria-selected="false"><svg class="icon"><use href="#i-star"/></svg>收藏</button>
-                </div>
-                <div id="history-list" class="history-list" role="tabpanel"></div>
-              </section>
 
-            </div>
-          </div>
-          <section id="account-view" class="account-view" hidden>
-            <div class="account-card card">
-              <div class="account-heading">
-                <div><div class="eyebrow">账号管理</div><h2>账号与设备</h2></div>
-                <span id="account-user" class="account-badge">未登录</span>
+            <section id="settings-view" class="settings-view" hidden>
+              <div class="page-heading">
+                <div class="eyebrow">偏好设置</div>
+                <h1>客户端设置</h1>
+                <p>所有设置保存在本机，涉及会话的选项在下次连接时生效。</p>
               </div>
-              <p class="section-description">登录后绑定本机，在设备列表中管理和连接可信设备。</p>
-              <form id="account-form" class="account-form">
-                <div class="account-field"><label for="account-name">账号</label>
-                  <input id="account-name" autocomplete="username" minlength="3" maxlength="32" required placeholder="输入账号名" /></div>
-                <div class="account-field"><label for="account-password">密码</label>
-                  <input id="account-password" type="password" autocomplete="current-password" maxlength="128" required placeholder="注册密码至少 12 字节" /></div>
-                <div class="settings-save"><button class="primary-button" type="submit" value="login">登录</button><button class="secondary-button" type="submit" value="register">注册账号</button></div>
-              </form>
-              <div id="account-panel" hidden>
-                <form id="link-form" class="link-form">
-                  <div class="account-field"><label for="device-name">本机名称</label>
-                    <input id="device-name" maxlength="64" value="本机" required /></div>
-                  <button class="secondary-button" type="submit">绑定本机</button>
-                </form>
-                <div class="device-list-heading">
-                  <div><h3>设备列表 <span id="device-count" class="count">0</span></h3><p>选择在线设备后输入验证码即可连接。</p></div>
-                  <div class="settings-save account-actions"><button id="refresh-devices" class="secondary-button" type="button"><svg class="icon"><use href="#i-refresh"/></svg>刷新</button><button id="account-logout" class="secondary-button" type="button">退出登录</button></div>
+              <div class="settings-layout">
+                <nav class="settings-nav" id="settings-nav" aria-label="设置分类">
+                  <button class="settings-nav-item active" type="button" data-section="general" aria-pressed="true">
+                    <svg class="icon"><use href="#i-sliders"/></svg><span>常规</span>
+                  </button>
+                  <button class="settings-nav-item" type="button" data-section="security" aria-pressed="false">
+                    <svg class="icon"><use href="#i-lock"/></svg><span>安全与隐私</span>
+                  </button>
+                  <button class="settings-nav-item" type="button" data-section="display" aria-pressed="false">
+                    <svg class="icon"><use href="#i-display"/></svg><span>显示</span>
+                  </button>
+                  <button class="settings-nav-item" type="button" data-section="network" aria-pressed="false">
+                    <svg class="icon"><use href="#i-network"/></svg><span>网络</span>
+                  </button>
+                  <button class="settings-nav-item" type="button" data-section="about" aria-pressed="false">
+                    <svg class="icon"><use href="#i-info"/></svg><span>关于</span>
+                  </button>
+                </nav>
+
+                <div class="settings-panels">
+                  <section class="settings-panel card" data-panel="general">
+                    <div class="settings-panel-head"><h2>常规</h2><p>外观与会话默认偏好。</p></div>
+                    <div class="setting-row">
+                      <div class="setting-meta"><label for="default-quality">默认画质</label><small>新会话初始画质，会话中可随时切换。</small></div>
+                      <select id="default-quality" class="setting-control">
+                        <option value="smooth">流畅 · 720p / 15fps</option>
+                        <option value="balanced">均衡 · 1080p / 30fps</option>
+                        <option value="high">高清 · 原生 / 30fps</option>
+                      </select>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-meta"><label for="autostart">开机自启</label><small>登录当前系统账户时自动启动 RPDesk。</small></div>
+                      <div class="setting-control setting-control-inline">
+                        <label class="switch"><input id="autostart" type="checkbox" /><span class="switch-track"></span></label>
+                        <span id="autostart-status" class="feedback"></span>
+                      </div>
+                    </div>
+                  </section>
+
+                  <section class="settings-panel card" data-panel="security" hidden>
+                    <div class="settings-panel-head"><h2>安全与隐私</h2><p>剪贴板、文件、无人值守访问与审计记录。</p></div>
+                    <div class="setting-row">
+                      <div class="setting-meta"><label for="clipboard-receive">允许远程覆盖本机剪贴板文本</label><small>仅支持 8 KiB 以内文本。</small></div>
+                      <label class="switch setting-control"><input id="clipboard-receive" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-meta"><label for="clipboard-share">允许远程获取本机剪贴板文本</label><small>关闭后自动同步剪贴板将不可用。</small></div>
+                      <label class="switch setting-control"><input id="clipboard-share" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <p id="clipboard-status" class="feedback settings-inline-status" role="status">剪贴板选项下次会话生效。</p>
+                    <div class="setting-row">
+                      <div class="setting-meta"><label for="file-receive">允许远程文件管理与双向传输</label><small>开启后，信任的控制端可浏览本机整个用户主目录、选择保存位置并双向传输文件；默认接收目录为数据目录下的 received-files。仅对信任的控制端开启。</small></div>
+                      <label class="switch setting-control"><input id="file-receive" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <div class="setting-actions">
+                      <button id="open-receive-dir" class="secondary-button" type="button">打开接收目录</button>
+                    </div>
+                    <p id="file-status" class="feedback settings-inline-status" role="status"></p>
+
+                    <div class="setting-subhead"><h3>固定密码与无人值守</h3></div>
+                    <div class="setting-row">
+                      <div class="setting-meta"><label for="fixed-access">启用固定密码和无人值守</label><small>启用后生成随机密码，替代一次性验证码。</small></div>
+                      <label class="switch setting-control"><input id="fixed-access" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <div class="setting-actions">
+                      <button id="copy-fixed" class="secondary-button" type="button" disabled>复制固定密码</button>
+                      <button id="rotate-fixed" class="secondary-button" type="button" disabled>重新生成密码</button>
+                    </div>
+                    <div id="rotate-confirm" class="setting-actions danger-confirm" hidden>
+                      <span>旧密码将失效，当前被控会话将断开。</span>
+                      <button id="confirm-rotate" class="danger-button" type="button">确认生成</button>
+                      <button id="cancel-rotate" class="secondary-button" type="button">取消</button>
+                    </div>
+                    <p id="fixed-status" class="feedback settings-inline-status" role="status">启用后生成随机密码，替代一次性验证码。</p>
+
+                    <div class="setting-subhead"><h3>同账号免密</h3></div>
+                    <div class="setting-row">
+                      <div class="setting-meta"><label for="same-account-free">允许同账号绑定设备免密连接本机</label><small>开启且本机登录账号后，账号内已绑定设备无需验证码即可接入；校验不通过仍可使用验证码。仅建议在受信任的信令服务器（WSS 或本机回环）下开启。</small></div>
+                      <label class="switch setting-control"><input id="same-account-free" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <p id="same-account-status" class="feedback settings-inline-status" role="status">需在「账号与设备」登录账号并把本机绑定到该账号后生效。</p>
+
+                    <div class="setting-subhead"><h3>访问审计</h3></div>
+                    <div class="setting-actions"><button id="show-access-log" class="secondary-button" type="button">查看访问记录</button></div>
+                    <ul id="access-log" class="access-log" hidden></ul>
+                  </section>
+
+                  <section class="settings-panel card" data-panel="display" hidden>
+                    <div class="settings-panel-head"><h2>显示</h2><p>选择被控时共享的屏幕，以及是否允许主控端远程切换。</p></div>
+                    <div class="setting-row">
+                      <div class="setting-meta"><label for="display-select">被控屏幕</label><small>多显示器时指定共享的屏幕。</small></div>
+                      <select id="display-select" class="setting-control"><option value="">主屏幕</option></select>
+                    </div>
+                    <div class="setting-row">
+                      <div class="setting-meta"><label for="remote-display-switch">允许主控端在会话中切换屏幕</label><small>会话工具栏中可直接切换远程屏幕。</small></div>
+                      <label class="switch setting-control"><input id="remote-display-switch" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <div class="setting-actions">
+                      <button id="save-display" class="secondary-button" type="button">保存屏幕</button>
+                      <span id="display-status" class="feedback" role="status">下次会话生效。</span>
+                    </div>
+                  </section>
+
+                  <section class="settings-panel card" data-panel="network" hidden>
+                    <div class="settings-panel-head"><h2>网络与信令</h2><p>信令服务器地址用于设备注册、连接协商与中继协调。</p></div>
+                    <div class="setting-row setting-row-stack">
+                      <div class="setting-meta"><label for="server-url">信令服务器地址</label><small>仅支持 ws:// 或 wss://，例如 wss://signal.example.com/ws。</small></div>
+                      <input id="server-url" type="url" class="setting-control" placeholder="wss://example.com/ws" />
+                    </div>
+                    <div class="setting-actions">
+                      <button id="save-server" class="secondary-button" type="button">保存地址</button>
+                      <span id="server-status" class="feedback" role="status"></span>
+                    </div>
+                    <p class="feedback settings-inline-status">保存后重启应用生效；环境变量 RD_SERVER 优先级高于此处配置。</p>
+                  </section>
+
+                  <section class="settings-panel card" data-panel="about" hidden>
+                    <div class="settings-panel-head"><h2>关于 RPDesk</h2><p>轻量、自托管的远程桌面客户端。</p></div>
+                    <dl class="about-grid">
+                      <div><dt>客户端版本</dt><dd>0.1.0</dd></div>
+                      <div><dt>连接架构</dt><dd>WebRTC 直连 / TURN 中继，端到端媒体加密</dd></div>
+                      <div><dt>会话窗口</dt><dd>远程连接在独立窗口中运行，关闭窗口即断开会话</dd></div>
+                      <div><dt>项目协议</dt><dd>MIT License</dd></div>
+                    </dl>
+                  </section>
                 </div>
-                <label class="device-search-label" for="device-search">筛选设备</label>
-                <input id="device-search" type="search" placeholder="按名称或识别码搜索" />
-                <div id="account-devices" class="account-devices"></div>
               </div>
-              <div id="account-status" class="feedback" role="status" aria-live="polite"></div>
-            </div>
-          </section>
-        </div>
-        <section id="session" hidden>
-          <div class="session-heading"><div><div class="eyebrow">远程控制</div><h1>会话画面</h1></div><span id="sessioninfo" class="session-badge"></span></div>
-          <div class="session-frame">
-            <div class="toolbar">
-              <label>画质 <select id="session-quality"><option value="smooth">流畅</option><option value="balanced">均衡</option><option value="high">高清</option></select></label>
-              <button id="mute" class="secondary-button">静音</button>
-              <button id="send-clipboard" class="secondary-button">发送剪贴板文本</button>
-              <button id="get-clipboard" class="secondary-button">获取远程剪贴板</button>
-              <label><input id="sync-clipboard" type="checkbox" /> 自动同步文本</label>
-              <label id="session-display-label" hidden>屏幕 <select id="session-display"></select></label>
-              <button id="send-file" class="secondary-button">发送文件</button>
-              <input id="file-picker" type="file" hidden />
-              <button id="cancel-file" class="secondary-button" hidden>取消传输</button>
-              <span id="file-progress" role="status"></span>
-              <button id="release-input" class="secondary-button">释放输入</button>
-              <button id="disconnect" class="danger-button">断开连接</button>
-            </div>
-            <div class="video-wrap"><video id="screen" autoplay playsinline muted></video></div>
-            <div id="session-stats" class="session-stats" aria-live="off"></div>
+            </section>
           </div>
-        </section>
-      </main>
-      <footer class="app-footer"><span><svg class="icon"><use href="#i-shield"/></svg> RPDesk 远程桌面</span><span>桌面客户端</span></footer>
-    </div>
-    <dialog id="settings-dialog">
-      <div class="dialog-header"><div><div class="eyebrow">偏好设置</div><h2>客户端设置</h2></div><button id="close-settings" class="small-icon" aria-label="关闭设置"><svg class="icon"><use href="#i-close"/></svg></button></div>
-      <div class="settings-fields">
-        <label for="server-url">信令服务器</label>
-        <input id="server-url" type="url" placeholder="wss://example.com/ws" />
-        <div class="settings-save"><button id="save-server" class="secondary-button">保存地址</button><span id="server-status" class="feedback" role="status"></span></div>
-        <label for="default-quality">默认画质</label>
-        <select id="default-quality"><option value="smooth">流畅 · 720p / 15fps</option><option value="balanced">均衡 · 1080p / 30fps</option><option value="high">高清 · 原生 / 30fps</option></select>
-        <label><input id="clipboard-receive" type="checkbox" /> 允许远程覆盖本机剪贴板文本</label>
-        <label><input id="clipboard-share" type="checkbox" /> 允许远程获取本机剪贴板文本</label>
-        <span id="clipboard-status" class="feedback" role="status">下次会话生效，仅支持 8 KiB 以内文本。</span>
-        <label><input id="file-receive" type="checkbox" /> 允许远程发送文件</label>
-        <span id="file-status" class="feedback" role="status"></span>
-        <label><input id="autostart" type="checkbox" /> 登录系统时启动 RPDesk</label>
-        <span id="autostart-status" class="feedback" role="status"></span>
-        <label for="display-select">被控屏幕</label>
-        <label><input id="remote-display-switch" type="checkbox" /> 允许主控端在会话中切换屏幕</label>
-        <select id="display-select"><option value="">主屏幕</option></select>
-        <div class="settings-save"><button id="save-display" class="secondary-button">保存屏幕</button><span id="display-status" class="feedback" role="status">下次会话生效。</span></div>
-        <label><input id="fixed-access" type="checkbox" /> 启用固定密码和无人值守</label>
-        <div class="settings-save"><button id="copy-fixed" class="secondary-button" disabled>复制固定密码</button><button id="rotate-fixed" class="secondary-button" disabled>重新生成密码</button></div>
-        <div id="rotate-confirm" class="settings-save" hidden><span>旧密码将失效，当前被控会话将断开。</span><button id="confirm-rotate" class="danger-button">确认生成</button><button id="cancel-rotate" class="secondary-button">取消</button></div>
-        <span id="fixed-status" class="feedback" role="status">启用后生成随机密码，替代一次性验证码。</span>
-        <div class="settings-save"><button id="show-access-log" class="secondary-button">查看访问记录</button></div>
-        <ul id="access-log" class="access-log" hidden></ul>
+        </main>
+        <footer class="app-footer"><span><svg class="icon"><use href="#i-shield"/></svg> RPDesk 远程桌面</span><span>桌面客户端</span></footer>
       </div>
-    </dialog>
+    </div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

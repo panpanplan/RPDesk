@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use rd_core::capture::{displays, DisplaySelection};
 use rd_core::input::EnigoInjector;
 use rd_host::{lan_ips, HostSession, IceConfig};
-use rd_ice::turn::TurnConfig;
+use rd_ice::turn::{TurnConfig, TurnTransport};
 use rd_protocol::signaling::{
     auth_response, gen_code, gen_nonce, AccountAction, AccountData, ClientMessage, ServerMessage, SignalPayload,
 };
@@ -26,6 +26,11 @@ struct HostReg {
     cand_tx: HashMap<String, mpsc::UnboundedSender<String>>,
 }
 
+/// 来源设备 ID 是否在本账号绑定设备列表中（同账号免密的核心判定，抽成纯函数便于单测）。
+fn peer_bound_to_account(devices: &[rd_protocol::signaling::AccountDevice], peer: &str) -> bool {
+    devices.iter().any(|device| device.id == peer)
+}
+
 struct Inner {
     my_id: Option<String>,
     code: String,
@@ -40,8 +45,15 @@ struct Inner {
     active_host: Option<String>,
     viewer_code: HashMap<String, String>,
     pending_target_code: Option<String>,
+    // 独立会话窗口的启动参数（主窗口写入，会话窗口 take 走）。
+    session_launch: Option<SessionLaunch>,
+    // 本端作为主控观看者时已认证通过的会话 id，用于会话窗口关闭时精确断开。
+    viewer_session: Option<String>,
     auth_fails: u32,
     auth_window: Instant,
+    /// 本端信令连接上是否已通过账号登录/注册（AccountReply Profile 置位，Logout Done 清除）。
+    /// 仅用于同账号免密开关的快速前置判断；最终信任以 AccountAction::List 实时结果为准。
+    account_logged_in: bool,
 }
 
 impl Inner {
@@ -60,7 +72,7 @@ pub struct Manager {
     inner: Arc<Mutex<Inner>>,
     out_tx: mpsc::UnboundedSender<ClientMessage>,
     host_reg: Arc<Mutex<HostReg>>,
-    account_pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<AccountData, String>>>>,
+    account_pending: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<AccountData, String>>>>>,
     account_transport: AtomicBool,
 }
 
@@ -93,6 +105,12 @@ struct ErrorPayload {
     code: String,
     message: String,
 }
+/// 主窗口发起连接后暂存的会话启动参数，由独立会话窗口加载时取走。
+#[derive(Clone, Serialize)]
+pub struct SessionLaunch {
+    pub target: String,
+    pub code: String,
+}
 
 fn ice_cfg_from_env() -> IceConfig {
     let stun = std::env::var("RD_STUN").ok();
@@ -102,6 +120,7 @@ fn ice_cfg_from_env() -> IceConfig {
         username: std::env::var("RD_TURN_USER").unwrap_or_default(),
         password: std::env::var("RD_TURN_PASS").unwrap_or_default(),
         realm: std::env::var("RD_TURN_REALM").unwrap_or_default(),
+        transport: TurnTransport::from_env(),
     });
     IceConfig { stun_server: stun, turn }
 }
@@ -123,12 +142,15 @@ impl Manager {
                 active_host: None,
                 viewer_code: HashMap::new(),
                 pending_target_code: None,
+                session_launch: None,
+                viewer_session: None,
                 auth_fails: 0,
                 auth_window: Instant::now(),
+                account_logged_in: false,
             })),
             out_tx,
             host_reg: Arc::new(Mutex::new(HostReg::default())),
-            account_pending: Mutex::new(HashMap::new()),
+            account_pending: Arc::new(Mutex::new(HashMap::new())),
             account_transport: AtomicBool::new(false),
         }
     }
@@ -244,8 +266,22 @@ impl Manager {
             servers.push(serde_json::json!({ "urls": format!("stun:{s}") }));
         }
         if let Some(t) = &cfg.turn {
+            // 同一组凭据下发多种传输：浏览器按网络环境自行选择。
+            // - turn/UDP：默认低延迟；
+            // - turn/TCP：封锁 UDP 的网络走 coturn 3478 TCP；
+            // - turns/TLS：若配置 RD_TURN_TLS_SERVER（通常指向 coturn 443 TLS），
+            //   严格企业网/校园网下伪装成 HTTPS 出站。
+            let mut urls = vec![
+                format!("turn:{}?transport=udp", t.turn_server),
+                format!("turn:{}?transport=tcp", t.turn_server),
+            ];
+            if let Ok(tls_server) = std::env::var("RD_TURN_TLS_SERVER") {
+                if !tls_server.trim().is_empty() {
+                    urls.push(format!("turns:{}?transport=tcp", tls_server.trim()));
+                }
+            }
             servers.push(serde_json::json!({
-                "urls": format!("turn:{}", t.turn_server),
+                "urls": urls,
                 "username": t.username,
                 "credential": t.password,
             }));
@@ -271,6 +307,8 @@ impl Manager {
         inner.host_authorized.clear();
         inner.viewer_code.clear();
         inner.pending_target_code = None;
+        inner.session_launch = None;
+        inner.viewer_session = None;
     }
 
     pub fn refresh_code(&self, app: &AppHandle) -> String {
@@ -288,6 +326,29 @@ impl Manager {
     pub fn viewer_request(&self, target: String, code: String) {
         self.inner.lock().unwrap().pending_target_code = Some(code);
         self.send(ClientMessage::Request { target });
+    }
+
+    /// 主窗口校验通过后暂存连接参数，随后创建会话窗口。
+    pub fn prepare_session_launch(&self, target: String, code: String) {
+        self.inner.lock().unwrap().session_launch = Some(SessionLaunch { target, code });
+    }
+
+    /// 会话窗口前端加载后取走启动参数（一次性）。
+    pub fn take_session_launch(&self) -> Option<SessionLaunch> {
+        self.inner.lock().unwrap().session_launch.take()
+    }
+
+    /// 会话窗口关闭（窗口按钮或原生关闭）时调用：幂等地断开观看会话并清理暂存参数。
+    pub fn session_window_closing(&self) {
+        let session = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.session_launch = None;
+            inner.pending_target_code = None;
+            inner.viewer_session.take()
+        };
+        if let Some(session) = session {
+            self.disconnect(&session);
+        }
     }
 
     pub fn viewer_signal(&self, session: String, sdp: String) {
@@ -320,6 +381,15 @@ impl Manager {
     pub fn on_message(&self, msg: ServerMessage, app: &AppHandle) {
         match msg {
             ServerMessage::AccountReply { request_id, result } => {
+                match &result {
+                    Ok(AccountData::Profile { .. }) => {
+                        self.inner.lock().unwrap().account_logged_in = true;
+                    }
+                    Ok(AccountData::Done) => {
+                        self.inner.lock().unwrap().account_logged_in = false;
+                    }
+                    _ => {}
+                }
                 if let Some(tx) = self.account_pending.lock().unwrap().remove(&request_id) {
                     let _ = tx.send(result);
                 }
@@ -352,13 +422,22 @@ impl Manager {
                     });
                     return;
                 }
-                inner.host_pending.insert(session.clone(), HostPending { nonce: nonce.clone(), created: Instant::now(), peer: Some(from) });
+                inner.host_pending.insert(session.clone(), HostPending { nonce: nonce.clone(), created: Instant::now(), peer: Some(from.clone()) });
                 drop(inner);
                 let _ = app.emit("host://incoming", SessionPayload { session: session.clone() });
-                self.send(ClientMessage::Relay {
-                    session: session.clone(),
-                    message: Box::new(ServerMessage::Challenge { session, nonce }),
-                });
+                // 同账号免密：开关开启 + 本连接已登录账号 + 安全传输（WSS/回环）时，
+                // 先做账号绑定校验，校验未决前不发 Challenge，避免空验证码 Auth 抢跑导致会话被关。
+                let passwordless_armed = crate::settings::same_account_free(app)
+                    && self.inner.lock().unwrap().account_logged_in
+                    && self.account_transport.load(Ordering::Relaxed);
+                if passwordless_armed {
+                    self.spawn_same_account_check(session, from);
+                } else {
+                    self.send(ClientMessage::Relay {
+                        session: session.clone(),
+                        message: Box::new(ServerMessage::Challenge { session, nonce }),
+                    });
+                }
             }
             ServerMessage::Challenge { session, nonce } => {
                 let code = self.inner.lock().unwrap().viewer_code.get(&session).cloned();
@@ -371,7 +450,14 @@ impl Manager {
                 self.handle_auth(session, response);
             }
             ServerMessage::AuthResult { session, ok, reason } => {
-                self.inner.lock().unwrap().viewer_code.remove(&session);
+                let mut inner = self.inner.lock().unwrap();
+                inner.viewer_code.remove(&session);
+                if ok {
+                    inner.viewer_session = Some(session.clone());
+                } else if inner.viewer_session.as_deref() == Some(session.as_str()) {
+                    inner.viewer_session = None;
+                }
+                drop(inner);
                 let _ = app.emit("sig://auth_result", AuthResultPayload { session, ok, reason });
             }
             ServerMessage::Signal { session, payload } => match payload {
@@ -394,14 +480,82 @@ impl Manager {
             }
             ServerMessage::SessionClosed { session } => {
                 self.disconnect_local(&session);
+                let mut inner = self.inner.lock().unwrap();
+                if inner.viewer_session.as_deref() == Some(session.as_str()) {
+                    inner.viewer_session = None;
+                }
+                drop(inner);
                 let _ = app.emit("sig://closed", SessionPayload { session });
             }
             ServerMessage::HeartbeatAck => {}
         }
     }
 
+    /// 同账号免密：实时拉取本账号绑定设备列表，来源设备在列表中则直接回 AuthResult ok；
+    /// 未登录/超时/列表失败/设备不匹配时补发 Challenge，安全回退到验证码流程。
+    fn spawn_same_account_check(&self, session: String, peer: String) {
+        let request_id = gen_nonce();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.account_pending.lock().unwrap().insert(request_id.clone(), tx);
+        let cleanup_id = request_id.clone();
+        let account_pending = self.account_pending.clone();
+        let inner = self.inner.clone();
+        let out_tx = self.out_tx.clone();
+        tokio::spawn(async move {
+            let allowed = match tokio::time::timeout(Duration::from_secs(3), rx).await {
+                Ok(Ok(Ok(AccountData::Devices { devices }))) => peer_bound_to_account(&devices, &peer),
+                _ => false,
+            };
+            account_pending.lock().unwrap().remove(&cleanup_id);
+
+            let mut guard = inner.lock().unwrap();
+            if !guard.host_pending.contains_key(&session) {
+                // 会话已关闭或被清理：放弃放行，避免向失效会话写授权。
+                return;
+            }
+            if allowed {
+                guard.host_pending.remove(&session);
+                guard.host_authorized.insert(session.clone(), Instant::now());
+                let audit_path = guard.audit_path.clone();
+                drop(guard);
+                if let Some(path) = audit_path {
+                    if let Err(error) = crate::audit::record(&path, &peer, true) {
+                        eprintln!("访问记录写入失败: {error}");
+                    }
+                }
+                let result_session = session.clone();
+                let _ = out_tx.send(ClientMessage::Relay {
+                    session,
+                    message: Box::new(ServerMessage::AuthResult {
+                        session: result_session,
+                        ok: true,
+                        reason: None,
+                    }),
+                });
+            } else {
+                let nonce = guard.host_pending.get(&session).map(|p| p.nonce.clone());
+                drop(guard);
+                if let Some(nonce) = nonce {
+                    let challenge_session = session.clone();
+                    let _ = out_tx.send(ClientMessage::Relay {
+                        session,
+                        message: Box::new(ServerMessage::Challenge { session: challenge_session, nonce }),
+                    });
+                }
+            }
+        });
+        self.send(ClientMessage::Account {
+            request_id,
+            action: AccountAction::List,
+        });
+    }
+
     fn handle_auth(&self, session: String, response: String) {
         let mut inner = self.inner.lock().unwrap();
+        // 免密校验已放行（host_authorized）后，迟到/重复的 Auth 不应再回失败并触发关会话。
+        if !inner.host_pending.contains_key(&session) && inner.host_authorized.contains_key(&session) {
+            return;
+        }
         if inner.auth_window.elapsed() > Duration::from_secs(60) {
             inner.auth_fails = 0;
             inner.auth_window = Instant::now();
@@ -416,7 +570,18 @@ impl Manager {
                 },
             None => false,
         };
-        if !ok {
+        // 免密发起方在回退 Challenge 后会提交空验证码响应；这类失败是预期的流程回退，
+        // 不计入暴力破解锁定，避免误点 5 次后连累正常验证码连接。
+        let empty_attempt = inner
+            .host_pending
+            .get(&session)
+            .map(|p| {
+                use subtle::ConstantTimeEq;
+                let empty_expected = auth_response("", &p.nonce);
+                bool::from(empty_expected.as_bytes().ct_eq(response.as_bytes()))
+            })
+            .unwrap_or(false);
+        if !ok && !empty_attempt {
             inner.auth_fails += 1;
         }
         let locked = inner.auth_fails >= 5;
@@ -466,6 +631,21 @@ impl Manager {
             }
         };
         let display = Arc::new(display);
+        // 会话建立时先枚举当前屏幕支持的 OS 分辨率，供观看端「显示」菜单展示。
+        // CGDisplayCopyAllDisplayModes / EnumDisplaySettingsW 是可能耗时数十毫秒的
+        // 阻塞式系统调用，放到独立线程执行，避免卡住信令 async 循环；枚举完成后
+        // revision 推进，host 循环会自动补发 display_state。
+        {
+            let display = display.clone();
+            let key = display.active().key;
+            std::thread::Builder::new()
+                .name("rd-display-modes".to_string())
+                .spawn(move || match rd_core::displayctl::list_modes(&key) {
+                    Ok(modes) => display.set_modes(modes),
+                    Err(error) => eprintln!("display modes enumerate failed: {error}"),
+                })
+                .ok();
+        }
         let injector = match EnigoInjector::with_displays(display.clone()) {
             Ok(i) => Arc::new(Mutex::new(i)),
             Err(_) => {
@@ -520,6 +700,9 @@ impl Manager {
                 };
                 host.set_clipboard_receive(crate::settings::clipboard_receive(&app2));
                 host.set_clipboard_share(crate::settings::clipboard_share(&app2));
+                // 观看端静音消息经 host 写入此门控，音频线程据此跳过 Opus 编码。
+                let audio_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                host.set_audio_gate(audio_enabled.clone());
                 if crate::settings::remote_display_switch(&app2) {
                     host.set_display_selection(Some(display.clone()));
                 }
@@ -536,23 +719,49 @@ impl Manager {
                 // 屏幕内容起步 4Mbps；运行期由 str0m BWE 在 1–8Mbps 区间回写（见 host.run）。
                 let bitrate = Arc::new(std::sync::atomic::AtomicU32::new(4_000_000));
                 let keyframe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                // quality=用户手动档（host run 的 DataChannel 写入）；effective_quality 是
+                // 弱网自适应后的实际捕获档，fps_cap 是自适应帧率上限，dropped 为发送丢帧计数。
                 let quality = Arc::new(std::sync::atomic::AtomicU32::new(1));
-                let v_quality = quality.clone();
+                let effective_quality = Arc::new(std::sync::atomic::AtomicU32::new(1));
+                // 观看端显式选择远程分辨率后锁定采集尺寸；0=跟随画质/弱网自适应。
+                let resolution = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let fps_cap = Arc::new(std::sync::atomic::AtomicU32::new(30));
+                let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                rd_core::video::spawn_adaptive_controller(
+                    stop.clone(),
+                    quality.clone(),
+                    effective_quality.clone(),
+                    fps_cap.clone(),
+                    bitrate.clone(),
+                    dropped.clone(),
+                );
+                let v_effective = effective_quality.clone();
+                let v_resolution = resolution.clone();
+                let v_fps = fps_cap.clone();
+                let v_dropped = dropped.clone();
                 let v_stop = stop.clone(); let v_bit = bitrate.clone(); let v_key = keyframe.clone();
                 std::thread::spawn(move || {
-                    let capture = match rd_core::capture::SwitchingCapture::new(display, v_key.clone()) {
-                        Ok(capture) => capture,
-                        Err(error) => {
-                            eprintln!("capture initialization failed: {error}");
-                            return;
-                        }
-                    };
-                    let capture = rd_core::capture::QualityCapture::new(capture, v_quality.clone());
+                    // 采集分项计时：统计行分别显示 grab（系统抓屏）与 resize（缩放）。
+                    let capture_timings = Arc::new(rd_core::capture::CaptureTimings::default());
                     // Windows：MF 硬编优先，循环内随画质/分辨率重建编码器；仅当 MF 初始不可用
                     // 或发生致命错误返回时，才在同线程用 OpenH264 软编兜底（fps 拉接口）。
+                    // 自适应线程改写 v_effective 后，MF 循环经 capture.size() 检测尺寸并重建。
+                    // 平台采集器含 !Send 句柄，必须在实际驱动它的线程内创建。
                     #[cfg(windows)]
                     let capture = {
-                        let mut capture = capture;
+                        let switching = match rd_core::capture::SwitchingCapture::new(display, v_key.clone()) {
+                            Ok(capture) => capture,
+                            Err(error) => {
+                                eprintln!("capture initialization failed: {error}");
+                                return;
+                            }
+                        };
+                        let mut capture = rd_core::capture::QualityCapture::new(
+                            switching,
+                            v_effective.clone(),
+                            v_resolution.clone(),
+                        )
+                        .with_timings(capture_timings.clone());
                         capture = rd_core::video::run_mf_video_loop(
                             capture,
                             v_stop.clone(),
@@ -560,7 +769,8 @@ impl Manager {
                             v_bit.clone(),
                             v_key.clone(),
                             video_tx.clone(),
-                            v_quality.clone(),
+                            v_effective.clone(),
+                            Some(capture_timings.clone()),
                         );
                         if v_stop.load(Ordering::Relaxed) {
                             return;
@@ -568,13 +778,91 @@ impl Manager {
                         eprintln!("[video] MF path ended; switching to OpenH264 software encoding");
                         capture
                     };
-                    let enc = match rd_core::encode::OpenH264Encoder::new(v_bit.load(Ordering::Relaxed), 30) {
-                        Ok(e) => e, Err(_) => return,
+                    // macOS 优先 VideoToolbox 硬编；创建失败回退 OpenH264 软编。
+                    // Box<dyn VideoEncoder> 擦除后端类型，run_video_loop 对两者统一驱动。
+                    let enc: Box<dyn rd_core::encode::VideoEncoder> = {
+                        #[cfg(target_os = "macos")]
+                        {
+                            match rd_core::vtenc::VideoToolboxEncoder::new(
+                                1920,
+                                1080,
+                                30,
+                                v_bit.load(Ordering::Relaxed),
+                            ) {
+                                Ok(hardware) => {
+                                    eprintln!("[video] VideoToolbox H.264 hardware encoder started");
+                                    Box::new(hardware)
+                                }
+                                Err(error) => {
+                                    eprintln!("[video] VideoToolbox unavailable ({error}); fallback to OpenH264");
+                                    match rd_core::encode::OpenH264Encoder::new(
+                                        v_bit.load(Ordering::Relaxed),
+                                        30,
+                                    ) {
+                                        Ok(software) => Box::new(software),
+                                        Err(_) => return,
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            match rd_core::encode::OpenH264Encoder::new(
+                                v_bit.load(Ordering::Relaxed),
+                                30,
+                            ) {
+                                Ok(software) => Box::new(software),
+                                Err(_) => return,
+                            }
+                        }
                     };
-                    rd_core::video::run_video_loop(capture, enc, v_stop, 30, v_bit, v_key, video_tx, v_quality);
+                    #[cfg(not(windows))]
+                    {
+                        // macOS/Linux：采集器（含 !Send 平台句柄）在独立采集线程内由工厂
+                        // 创建，与本编码线程构成深度 1 最新帧槽流水线，grab 与 enc 并行。
+                        let factory_timings = capture_timings.clone();
+                        let factory_key = v_key.clone();
+                        rd_core::video::run_video_loop_pipelined(
+                            move || {
+                                let switching =
+                                    rd_core::capture::SwitchingCapture::new(display, factory_key)?;
+                                let capture = rd_core::capture::QualityCapture::new(
+                                    switching,
+                                    v_effective,
+                                    v_resolution,
+                                )
+                                .with_timings(factory_timings);
+                                Ok(capture)
+                            },
+                            enc,
+                            v_stop,
+                            30,
+                            v_bit,
+                            v_key,
+                            video_tx,
+                            v_fps,
+                            v_dropped,
+                            Some(capture_timings),
+                        );
+                    }
+                    #[cfg(windows)]
+                    rd_core::video::run_video_loop(
+                        capture,
+                        enc,
+                        v_stop,
+                        30,
+                        v_bit,
+                        v_key,
+                        video_tx,
+                        v_fps,
+                        v_dropped,
+                        Some(capture_timings),
+                    );
                 });
                 // 音频线程：环回捕获 → opus 编码 → 送 run loop 转发。
-                let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+                // 有界通道（8 帧 ≈ 160ms）：网络/run loop 来不及消费时丢新帧，
+                // 与视频一致优先实时性，避免无界队列在阻塞时堆积内存与延迟。
+                let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>(8);
                 let audio_fb = rd_core::audio::FrameBuffer::default();
                 let audio_stop = stop.clone();
                 std::thread::spawn(move || {
@@ -590,16 +878,26 @@ impl Manager {
                         Err(_) => return,
                     };
                     while !audio_stop.load(Ordering::Relaxed) {
-                        let frame = audio_fb.take_frame();
-                        if let Ok(packet) = enc.encode(&frame) {
-                            if audio_tx.send(packet).is_err() {
-                                break;
+                        // 仅在攒满 20ms 真实样本时编码单声道帧；无新样本则跳过，不补零、不发静音包
+                        // （Opus DTX 由编码器内部处理持续静音）。
+                        if let Some(frame) = audio_fb.take_mono_frame_if_ready() {
+                            // 观看端静音期间持续排空采集缓冲但跳过编码/发送，恢复时无积压爆音。
+                            if audio_enabled.load(Ordering::Relaxed) {
+                                if let Ok(packet) = enc.encode(&frame) {
+                                    match audio_tx.try_send(packet) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            // 接收端积压：丢弃这一实时音频帧。
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                    }
+                                }
                             }
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 });
-                if let Err(e) = host.run(injector, stop.clone(), bitrate, keyframe, quality, (1_000_000, 8_000_000), cand_rx, audio_rx, video_rx).await {
+                if let Err(e) = host.run(injector, stop.clone(), bitrate, keyframe, quality, resolution, (1_000_000, 8_000_000), cand_rx, audio_rx, video_rx).await {
                     eprintln!("host run ended: {e}");
                 }
                 stop.store(true, Ordering::Relaxed);
@@ -686,5 +984,58 @@ mod tests {
         };
         manager.handle_auth("session".into(), auth_response(&code, &nonce));
         assert!(!manager.inner.lock().unwrap().claim_host("session"));
+    }
+
+    #[test]
+    fn peer_binding_check_matches_only_listed_device_id() {
+        let devices = vec![
+            rd_protocol::signaling::AccountDevice {
+                id: "111222333".into(), name: "mac-mini".into(), online: true, current: true,
+            },
+            rd_protocol::signaling::AccountDevice {
+                id: "444555666".into(), name: "win-tv".into(), online: false, current: false,
+            },
+        ];
+        assert!(peer_bound_to_account(&devices, "444555666"));
+        assert!(!peer_bound_to_account(&devices, "999888777"));
+        assert!(!peer_bound_to_account(&[], "111222333"));
+    }
+
+    #[test]
+    fn late_auth_after_passwordless_approval_is_ignored() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = Manager::new(tx);
+        // 免密放行后的状态：pending 已移除，authorized 存在。
+        manager.inner.lock().unwrap().host_authorized.insert("session".into(), Instant::now());
+        manager.handle_auth("session".into(), "stale-response".into());
+        // 不应回任何 AuthResult（否则服务器会按 ok:false 关闭已授权会话）。
+        assert!(rx.try_recv().is_err());
+        assert!(manager.inner.lock().unwrap().host_authorized.contains_key("session"));
+    }
+
+    #[test]
+    fn empty_code_fallback_failure_does_not_count_toward_lockout() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = Manager::new(tx);
+        let nonce = gen_nonce();
+        manager.inner.lock().unwrap().host_pending.insert(
+            "session".into(),
+            HostPending { peer: Some("111222333".into()), nonce: nonce.clone(), created: Instant::now() },
+        );
+        // 免密发起方在回退 Challenge 后提交的空验证码响应。
+        manager.handle_auth("session".into(), auth_response("", &nonce));
+        assert_eq!(manager.inner.lock().unwrap().auth_fails, 0);
+        assert!(!manager.inner.lock().unwrap().host_authorized.contains_key("session"));
+        let msg = rx.try_recv().expect("should still reply AuthResult bad_code");
+        match msg {
+            ClientMessage::Relay { message, .. } => match *message {
+                ServerMessage::AuthResult { ok, reason, .. } => {
+                    assert!(!ok);
+                    assert_eq!(reason.as_deref(), Some("bad_code"));
+                }
+                other => panic!("unexpected server message: {other:?}"),
+            },
+            other => panic!("unexpected client message: {other:?}"),
+        }
     }
 }

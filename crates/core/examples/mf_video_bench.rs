@@ -1,4 +1,9 @@
 //! 隔离测试：DxgiCapture + MfEncoder 事件循环（无 WebRTC），计 ni/ho/ne/sent。
+
+// Windows 专用示例：整体放入门控模块，非 Windows 平台由文件末尾的桩 main 接管，
+// 避免 rust-analyzer/cargo --all-targets 在 macOS 上解析 windows crate 报红。
+#[cfg(target_os = "windows")]
+mod windows_only {
 use rd_core::capture::{Capture, DxgiCapture};
 use rd_core::color::rgba_to_nv12;
 use rd_core::hwenc::{MfEncoder, MfEvent};
@@ -39,4 +44,15 @@ fn main() {
             last = Instant::now(); ni=0; ho=0; ne=0; sent=0; cap_ms=0; conv_ms=0; pi_ms=0; ev_ms=0;
         }
     }
+}
+} // mod windows_only
+
+#[cfg(target_os = "windows")]
+fn main() {
+    windows_only::main();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn main() {
+    eprintln!("mf_video_bench 仅支持 Windows（DXGI + MediaFoundation）");
 }

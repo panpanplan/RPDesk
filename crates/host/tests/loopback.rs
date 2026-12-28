@@ -26,13 +26,13 @@ impl Capture for MockCapture {
     fn size(&self) -> Result<(u32, u32), CaptureError> {
         Ok((640, 360))
     }
-    fn capture(&mut self) -> Result<RgbaImage, CaptureError> {
+    fn capture(&mut self) -> Result<Arc<RgbaImage>, CaptureError> {
         self.n += 1;
         let shift = (self.n * 7) % 640;
-        Ok(RgbaImage::from_fn(640, 360, |x, y| {
+        Ok(Arc::new(RgbaImage::from_fn(640, 360, |x, y| {
             let bar = if x >= shift && x < shift + 40 { 255 } else { 0 };
             Rgba([(x % 256) as u8, (y % 256) as u8, bar, 255])
-        }))
+        })))
     }
 }
 
@@ -110,17 +110,28 @@ async fn loopback_media_and_input() {
     let injector = Arc::new(Mutex::new(RecordingInjector::default()));
     let inj2 = injector.clone();
     let (_cand_tx, cand_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (_audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_audio_tx, audio_rx) = tokio::sync::mpsc::channel(8);
     let (video_tx, video_rx) = tokio::sync::mpsc::channel(4); // bounded：满则丢帧保实时
     let bitrate = Arc::new(std::sync::atomic::AtomicU32::new(1_000_000));
     let keyframe = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let bit2 = bitrate.clone(); let key2 = keyframe.clone(); let stop3 = stop.clone();
     std::thread::spawn(move || {
         let encoder = OpenH264Encoder::new(1_000_000, 30).unwrap();
-        rd_core::video::run_video_loop(MockCapture { n: 0 }, encoder, stop3, 30, bit2, key2, video_tx, Arc::new(std::sync::atomic::AtomicU32::new(1)));
+        rd_core::video::run_video_loop_pipelined(
+            || Ok(MockCapture { n: 0 }),
+            encoder,
+            stop3,
+            30,
+            bit2,
+            key2,
+            video_tx,
+            Arc::new(std::sync::atomic::AtomicU32::new(30)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            None,
+        );
     });
     let host_task = tokio::spawn(async move {
-        host.run(inj2, stop2, bitrate, keyframe, Arc::new(std::sync::atomic::AtomicU32::new(1)), (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await
+        host.run(inj2, stop2, bitrate, keyframe, Arc::new(std::sync::atomic::AtomicU32::new(1)), Arc::new(std::sync::atomic::AtomicU64::new(0)), (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await
     });
 
     // 4. 主控端阻塞驱动循环（std socket）放 spawn_blocking
@@ -175,12 +186,17 @@ async fn loopback_media_and_input() {
     assert!(recorded.events.iter().any(|e| matches!(e, InputEvent::Key { code, .. } if code == "KeyA")));
 }
 
-#[tokio::test]
-async fn loopback_file_transfer() {
-    use rd_protocol::file_transfer::{FileReply, FileRequest};
-    use sha2::{Digest, Sha256};
-
+/// 建立 files 通道 loopback 的公共样板，返回 (host_task, viewer, socket, cid, stop, directory)。
+async fn setup_file_loopback() -> (
+    tokio::task::JoinHandle<Result<(), String>>,
+    Rtc,
+    UdpSocket,
+    str0m::channel::ChannelId,
+    Arc<AtomicBool>,
+    std::path::PathBuf,
+) {
     let directory = std::env::temp_dir().join(format!("rpdesk-loopback-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut viewer = Rtc::new(Instant::now());
     viewer.add_local_candidate(Candidate::host(socket.local_addr().unwrap(), "udp").unwrap());
@@ -195,35 +211,63 @@ async fn loopback_file_transfer() {
     let stop = Arc::new(AtomicBool::new(false));
     let host_stop = stop.clone();
     let (_cand_tx, cand_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (_audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_audio_tx, audio_rx) = tokio::sync::mpsc::channel(8);
     let (_video_tx, video_rx) = tokio::sync::mpsc::channel(1);
     let host_task = tokio::spawn(async move {
         host.run(Arc::new(Mutex::new(RecordingInjector::default())), host_stop,
             Arc::new(std::sync::atomic::AtomicU32::new(1_000_000)),
             Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicU32::new(1)),
-            (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            (500_000, 4_000_000), cand_rx, audio_rx, video_rx)
+            .await
+            .map_err(|error| error.to_string())
     });
+    (host_task, viewer, socket, cid, stop, directory)
+}
+
+#[tokio::test]
+async fn loopback_file_upload() {
+    use rd_protocol::file_transfer::{FileReply, FileRequest};
+    use sha2::{Digest, Sha256};
+
+    let (host_task, mut viewer, socket, cid, stop, directory) = setup_file_loopback().await;
+    let parent = directory.to_string_lossy().into_owned();
     let completed = tokio::task::spawn_blocking(move || {
         let data = b"file transfer test";
-        let start = FileRequest::Start { name: "test.txt".into(), size: data.len() as u64,
-            sha256: hex::encode(Sha256::digest(data)) };
+        let begin = FileRequest::BeginUpload {
+            req_id: 1,
+            parent,
+            name: "test.txt".into(),
+            size: data.len() as u64,
+            sha256: hex::encode(Sha256::digest(data)),
+            overwrite: false,
+        };
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut buf = vec![0; 2000];
+        let mut sent_data = false;
+        let mut ended = false;
         while Instant::now() < deadline {
             for event in drive(&mut viewer, &socket, &mut buf) {
                 match event {
                     Event::ChannelOpen(id, _) if id == cid => {
-                        assert!(viewer.channel(cid).unwrap().write(false, &serde_json::to_vec(&start).unwrap()).unwrap());
+                        viewer.channel(cid).unwrap()
+                            .write(false, &serde_json::to_vec(&begin).unwrap()).unwrap();
                     }
-                    Event::ChannelData(message) if message.id == cid => {
+                    Event::ChannelData(message) if message.id == cid && !message.binary => {
                         match serde_json::from_slice::<FileReply>(&message.data).unwrap() {
-                            FileReply::Ack { received: 0 } => { assert!(viewer.channel(cid).unwrap().write(true, data).unwrap()); }
-                            FileReply::Ack { received } if received == data.len() as u64 => {
-                                assert!(viewer.channel(cid).unwrap().write(false, &serde_json::to_vec(&FileRequest::Finish).unwrap()).unwrap());
+                            FileReply::OperationOk { req_id: 1, .. } if !sent_data => {
+                                sent_data = true;
+                                viewer.channel(cid).unwrap().write(true, data).unwrap();
                             }
-                            FileReply::Complete => return true,
-                            FileReply::Error { message } => panic!("transfer failed: {message}"),
-                            _ => panic!("unexpected reply"),
+                            FileReply::Ack { received } if received == data.len() as u64 && !ended => {
+                                ended = true;
+                                let end = FileRequest::EndUpload { req_id: 1 };
+                                viewer.channel(cid).unwrap()
+                                    .write(false, &serde_json::to_vec(&end).unwrap()).unwrap();
+                            }
+                            FileReply::OperationOk { req_id: 1, .. } => return true,
+                            FileReply::Error { message, .. } => panic!("upload failed: {message}"),
+                            _ => {}
                         }
                     }
                     _ => {}
@@ -234,8 +278,72 @@ async fn loopback_file_transfer() {
     }).await.unwrap();
     stop.store(true, Ordering::Relaxed);
     host_task.await.unwrap().unwrap();
-    assert!(completed, "file transfer timed out");
+    assert!(completed, "file upload timed out");
     assert_eq!(std::fs::read(directory.join("test.txt")).unwrap(), b"file transfer test");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn loopback_file_download() {
+    use rd_protocol::file_transfer::{FileReply, FileRequest};
+    use sha2::{Digest, Sha256};
+
+    let (host_task, mut viewer, socket, cid, stop, directory) = setup_file_loopback().await;
+    let payload = b"download loopback payload ".repeat(4000); // ~104 KB，跨多个 32KB 块。
+    let source = directory.join("source.bin");
+    std::fs::write(&source, &payload).unwrap();
+    let expected_hash = hex::encode(Sha256::digest(&payload));
+
+    let completed = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut buf = vec![0; 2000];
+        let mut started = false;
+        let mut received: u64 = 0;
+        let mut assembled: Vec<u8> = Vec::with_capacity(payload.len());
+        while Instant::now() < deadline {
+            for event in drive(&mut viewer, &socket, &mut buf) {
+                match event {
+                    Event::ChannelOpen(id, _) if id == cid => {
+                        let request = FileRequest::BeginDownload {
+                            req_id: 2,
+                            path: source.to_string_lossy().into_owned(),
+                        };
+                        viewer.channel(cid).unwrap()
+                            .write(false, &serde_json::to_vec(&request).unwrap()).unwrap();
+                    }
+                    Event::ChannelData(message) if message.id == cid => {
+                        if message.binary {
+                            assembled.extend_from_slice(&message.data);
+                            received += message.data.len() as u64;
+                            let ack = FileRequest::Ack { received };
+                            viewer.channel(cid).unwrap()
+                                .write(false, &serde_json::to_vec(&ack).unwrap()).unwrap();
+                        } else {
+                            match serde_json::from_slice::<FileReply>(&message.data).unwrap() {
+                                FileReply::DownloadStarted { req_id: 2, size, .. } => {
+                                    assert_eq!(size, payload.len() as u64);
+                                    started = true;
+                                }
+                                FileReply::DownloadCompleted { req_id: 2, sha256 } => {
+                                    assert!(started, "completed before started");
+                                    assert_eq!(sha256, expected_hash);
+                                    assert_eq!(assembled, payload);
+                                    return true;
+                                }
+                                FileReply::Error { message, .. } => panic!("download failed: {message}"),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }).await.unwrap();
+    stop.store(true, Ordering::Relaxed);
+    host_task.await.unwrap().unwrap();
+    assert!(completed, "file download timed out");
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -261,12 +369,13 @@ async fn loopback_display_selection_rejects_unknown_display() {
     let stop = Arc::new(AtomicBool::new(false));
     let host_stop = stop.clone();
     let (_cand_tx, cand_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (_audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_audio_tx, audio_rx) = tokio::sync::mpsc::channel(8);
     let (_video_tx, video_rx) = tokio::sync::mpsc::channel(1);
     let host_task = tokio::spawn(async move {
         host.run(Arc::new(Mutex::new(RecordingInjector::default())), host_stop,
             Arc::new(std::sync::atomic::AtomicU32::new(1_000_000)),
             Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
             (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await
     });
     let completed = tokio::task::spawn_blocking(move || {

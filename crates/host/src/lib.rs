@@ -1,5 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,55 @@ impl Drop for InputGuard {
     }
 }
 
+/// 输入注入 worker：OS 注入（CGEvent/SendInput）可能因系统调用或互斥锁阻塞，
+/// 不能跑在 str0m 事件循环线程上（一次卡顿会拖住收包/心跳/媒体发送）。
+///
+/// 单个 worker 线程 + 单生产者 std mpsc 通道：同一 run 循环发出的事件严格保序，
+/// 高频 MouseMove 与点击/按键共用同一队列。Drop/shutdown 先丢 sender 再 join，
+/// 保证 `HostSession::run` 返回前队列里的事件已全部注入、InputGuard 已释放按键。
+struct InputWorker {
+    tx: Option<std::sync::mpsc::Sender<InputEvent>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InputWorker {
+    fn start(injector: Arc<Mutex<dyn InputInjector>>) -> Result<Self, HostError> {
+        let (tx, rx) = std::sync::mpsc::channel::<InputEvent>();
+        let handle = std::thread::Builder::new()
+            .name("rd-input-inject".to_string())
+            .spawn(move || {
+                let mut guard =
+                    InputGuard { injector, keys: Default::default(), buttons: Vec::new() };
+                while let Ok(event) = rx.recv() {
+                    guard.apply(&event);
+                }
+                // rx 断开后 guard 在此 drop：自动释放仍按下的键/按钮。
+            })?;
+        Ok(Self { tx: Some(tx), handle: Some(handle) })
+    }
+
+    fn send(&self, event: InputEvent) {
+        if let Some(tx) = &self.tx {
+            // 接收端仅在 worker 线程 panic 时消失；此时输入注入已不可用，忽略即可。
+            let _ = tx.send(event);
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for InputWorker {
+    fn drop(&mut self) {
+        // 错误提前返回路径也要确定性地排空队列并 join，避免会话结束后输入线程游离。
+        self.shutdown();
+    }
+}
+
 #[cfg(test)]
 mod input_guard_tests {
     use super::*;
@@ -71,6 +120,32 @@ mod input_guard_tests {
         let events = &recorder.lock().unwrap().events;
         assert!(events.contains(&InputEvent::Key { code: "KeyA".into(), pressed: false }));
         assert!(events.contains(&InputEvent::MouseButton { button: rd_protocol::MouseButton::Left, pressed: false }));
+    }
+
+    #[test]
+    fn worker_drains_in_order_and_releases_on_shutdown() {
+        let recorder = Arc::new(Mutex::new(RecordingInjector::default()));
+        let mut worker = InputWorker::start(recorder.clone()).unwrap();
+        worker.send(InputEvent::Key { code: "KeyA".into(), pressed: true });
+        for i in 0..50 {
+            worker.send(InputEvent::MouseMove { x: f64::from(i) / 50.0, y: 0.5 });
+        }
+        worker.send(InputEvent::Key { code: "KeyA".into(), pressed: false });
+        worker.shutdown();
+        let events = &recorder.lock().unwrap().events;
+        // shutdown 返回前 52 个事件必须全部按序注入（run() 返回后断言的依赖）
+        assert_eq!(events.len(), 52);
+        assert!(matches!(events[0], InputEvent::Key { pressed: true, .. }));
+        assert!(matches!(events[51], InputEvent::Key { pressed: false, .. }));
+
+        // 异常路径：只按下不抬起，drop worker 也必须释放按键
+        let recorder2 = Arc::new(Mutex::new(RecordingInjector::default()));
+        {
+            let worker2 = InputWorker::start(recorder2.clone()).unwrap();
+            worker2.send(InputEvent::Key { code: "KeyB".into(), pressed: true });
+        }
+        let events2 = &recorder2.lock().unwrap().events;
+        assert!(events2.contains(&InputEvent::Key { code: "KeyB".into(), pressed: false }));
     }
 }
 
@@ -105,6 +180,8 @@ pub struct HostSession {
     clipboard_receive: bool,
     clipboard_share: bool,
     displays: Option<Arc<rd_core::capture::DisplaySelection>>,
+    /// 远程声音是否启用（观看端静音时置 false，音频线程跳过编码）。
+    audio_enabled: Option<Arc<AtomicBool>>,
     file_directory: Option<std::path::PathBuf>,
 }
 
@@ -195,7 +272,7 @@ impl HostSession {
         let offer = SdpOffer::from_sdp_string(offer_sdp)?;
         let answer = rtc.sdp_api().accept_offer(offer)?;
 
-        let mut session = Self { rtc, transport, video_mid: None, audio_mid: None, clipboard_receive: false, clipboard_share: false, displays: None, file_directory: None };
+        let mut session = Self { rtc, transport, video_mid: None, audio_mid: None, clipboard_receive: false, clipboard_share: false, displays: None, audio_enabled: None, file_directory: None };
         let (_timeout, events) = session.drain().await?;
         for ev in events {
             if let Event::MediaAdded(m) = ev {
@@ -219,6 +296,10 @@ impl HostSession {
 
     pub fn set_display_selection(&mut self, displays: Option<Arc<rd_core::capture::DisplaySelection>>) {
         self.displays = displays;
+    }
+
+    pub fn set_audio_gate(&mut self, audio_enabled: Arc<AtomicBool>) {
+        self.audio_enabled = Some(audio_enabled);
     }
 
     pub fn set_file_directory(&mut self, directory: Option<std::path::PathBuf>) {
@@ -269,12 +350,14 @@ impl HostSession {
         bitrate: Arc<AtomicU32>,
         keyframe: Arc<AtomicBool>,
         quality: Arc<AtomicU32>,
+        resolution: Arc<AtomicU64>,
         bitrate_range: (u32, u32),
         mut candidate_rx: mpsc::UnboundedReceiver<String>,
-        mut audio_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        mut audio_rx: mpsc::Receiver<Vec<u8>>,
         mut video_rx: mpsc::Receiver<Vec<u8>>,
     ) -> Result<(), HostError> {
-        let mut input = InputGuard { injector, keys: Default::default(), buttons: Vec::new() };
+        // 输入注入移出媒体 run loop：OS 注入阻塞不再卡住 str0m 收发包循环。
+        let mut input = InputWorker::start(injector)?;
         let (clipboard_reply_tx, mut clipboard_reply_rx) = mpsc::channel::<ClipboardCommand>(4);
         let clipboard_tx = if self.clipboard_receive {
             let (tx, mut rx) = mpsc::channel::<(String, Option<u32>)>(1);
@@ -311,10 +394,13 @@ impl HostSession {
         let mut last_clipboard = None::<Instant>;
         let mut last_clipboard_read = None::<Instant>;
         let mut display_revision = None;
-        let (file_reply_tx, mut file_reply_rx) = mpsc::channel::<rd_protocol::file_transfer::FileReply>(4);
+        let (file_reply_tx, mut file_reply_rx) = mpsc::channel::<file_transfer::FileOutbound>(4);
         let mut file_reply_tx = Some(file_reply_tx);
         let mut file_channel = None;
         let mut input_channel = None;
+        // 独立的高频鼠标移动通道（浏览器侧以 ordered=false/maxRetransmits=0 创建）。
+        // 与可靠有序的 input 通道分离，避免丢失/乱序的光标包阻塞点击、按键和控制消息。
+        let mut mouse_channel = None;
         let mut file_tx: Option<mpsc::Sender<(bool, Vec<u8>)>> = None;
         let start = Instant::now();
         let mut media_buf = vec![0u8; 2000];
@@ -338,6 +424,18 @@ impl HostSession {
                         display_revision = None;
                     }
                     Event::ChannelClose(id) if input_channel == Some(id) => { input_channel = None; }
+                    Event::ChannelOpen(id, label) if label == "mouse" && mouse_channel.is_none() => {
+                        mouse_channel = Some(id);
+                    }
+                    Event::ChannelClose(id) if mouse_channel == Some(id) => { mouse_channel = None; }
+                    Event::ChannelData(d) if mouse_channel == Some(d.id) && !d.binary => {
+                        // 只接受 mouse_move：高频光标位置允许丢帧/乱序，注入最新坐标即可。
+                        if let Ok(ev) = serde_json::from_slice::<InputEvent>(&d.data) {
+                            if matches!(ev, InputEvent::MouseMove { .. }) {
+                                input.send(ev);
+                            }
+                        }
+                    }
                     Event::ChannelOpen(id, label) if label == "files" && file_reply_tx.is_some() => {
                         file_channel = Some(id);
                         let (tx, mut rx) = mpsc::channel::<(bool, Vec<u8>)>(4);
@@ -345,10 +443,11 @@ impl HostSession {
                         let replies = file_reply_tx.take().unwrap();
                         let directory = self.file_directory.clone();
                         tokio::task::spawn_blocking(move || {
-                            let mut receiver = file_transfer::Receiver::new(directory);
+                            let mut session = file_transfer::FileSession::new(directory);
                             while let Some((binary, data)) = rx.blocking_recv() {
-                                let reply = receiver.receive(binary, &data);
-                                if replies.blocking_send(reply).is_err() { break; }
+                                for outbound in session.handle(binary, &data) {
+                                    if replies.blocking_send(outbound).is_err() { return; }
+                                }
                             }
                         });
                     }
@@ -360,7 +459,7 @@ impl HostSession {
                         let limit = if d.binary { rd_protocol::file_transfer::FILE_CHUNK_BYTES } else { 4096 };
                         if d.data.len() > limit || file_tx.as_ref().is_none_or(|tx| tx.try_send((d.binary, d.data)).is_err()) {
                             if let Some(mut channel) = self.rtc.channel(d.id) {
-                                let reply = rd_protocol::file_transfer::FileReply::Error { message: "传输队列已满或请求过大".into() };
+                                let reply = rd_protocol::file_transfer::FileReply::error("传输队列已满或请求过大");
                                 let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
                             }
                             file_tx = None;
@@ -369,7 +468,7 @@ impl HostSession {
                     }
                     Event::ChannelData(d) if input_channel == Some(d.id) && !d.binary => {
                         if let Ok(ev) = serde_json::from_slice::<InputEvent>(&d.data) {
-                            input.apply(&ev);
+                            input.send(ev);
                         } else if let Ok(MediaCommand::Quality { quality: q }) = serde_json::from_slice(&d.data) {
                             let value = match q {
                                 VideoQuality::Smooth => 0,
@@ -378,12 +477,64 @@ impl HostSession {
                             };
                             quality.store(value, Ordering::Relaxed);
                             keyframe.store(true, Ordering::Relaxed);
+                        } else if let Ok(MediaCommand::AudioMute { muted }) = serde_json::from_slice(&d.data) {
+                            if let Some(gate) = &self.audio_enabled {
+                                gate.store(!muted, Ordering::Relaxed);
+                            }
                         } else if d.data.len() <= 64 * 1024 {
                             if d.data.len() <= 4096 {
-                                if let (Some(displays), Ok(rd_protocol::DisplayMessage::SelectDisplay { key })) =
-                                    (&self.displays, serde_json::from_slice(&d.data))
+                                if let Ok(rd_protocol::DisplayMessage::SelectDisplay { key }) =
+                                    serde_json::from_slice(&d.data)
                                 {
-                                    displays.request(&key);
+                                    if let Some(displays) = &self.displays {
+                                        displays.request(&key);
+                                        // 切屏后异步枚举新显示器支持的分辨率模式。
+                                        let displays = displays.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            match rd_core::displayctl::list_modes(&key) {
+                                                Ok(modes) => displays.set_modes(modes),
+                                                Err(error) => eprintln!("display modes enumerate failed: {error}"),
+                                            }
+                                        });
+                                    }
+                                    continue;
+                                }
+                                if let Ok(rd_protocol::DisplayMessage::SetDisplayMode { width, height }) =
+                                    serde_json::from_slice(&d.data)
+                                {
+                                    if let Some(displays) = &self.displays {
+                                        let displays = displays.clone();
+                                        let resolution = resolution.clone();
+                                        let keyframe = keyframe.clone();
+                                        // OS 显示切换可能耗时近 1 秒并阻塞在系统调用上，
+                                        // 必须移出 str0m 事件循环；结果经 DisplaySelection
+                                        // 的 revision/error 由 display_state 回送观看端。
+                                        tokio::task::spawn_blocking(move || {
+                                            let key = displays.active().key;
+                                            match rd_core::displayctl::set_mode(&key, width, height) {
+                                                Ok(()) => {
+                                                    // 刷新失败时保留旧模式列表；尺寸覆盖仍要提交，
+                                                    // 保证采集与鼠标映射跟随新分辨率。
+                                                    let modes = match rd_core::displayctl::list_modes(&key) {
+                                                        Ok(modes) => modes,
+                                                        Err(error) => {
+                                                            eprintln!("display modes refresh failed: {error}");
+                                                            displays.modes()
+                                                        }
+                                                    };
+                                                    // 尺寸 + 模式单次原子提交，只推进一次 revision。
+                                                    displays.commit_display_mode(width, height, modes);
+                                                    resolution.store(
+                                                        ((width as u64) << 32) | height as u64,
+                                                        Ordering::Relaxed,
+                                                    );
+                                                    // 分辨率变化后强制 IDR，避免解码器残留旧尺寸参考帧。
+                                                    keyframe.store(true, Ordering::Relaxed);
+                                                }
+                                                Err(error) => displays.set_mode_error(error.to_string()),
+                                            }
+                                        });
+                                    }
                                     continue;
                                 }
                             }
@@ -437,6 +588,7 @@ impl HostSession {
                         displays: choices.into_iter().map(|d| rd_protocol::DisplayChoice {
                             key: d.key, name: d.name, width: d.width, height: d.height, primary: d.primary,
                         }).collect(), selected, error,
+                        modes: displays.modes(),
                     };
                     if let Some(mut channel) = self.rtc.channel(id) {
                         if channel.write(false, &serde_json::to_vec(&message).unwrap_or_default()).is_ok() {
@@ -467,9 +619,16 @@ impl HostSession {
                             let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
                         }
                     }
-                    Some(reply) = file_reply_rx.recv() => {
+                    Some(outbound) = file_reply_rx.recv() => {
                         if let Some(mut channel) = file_channel.and_then(|id| self.rtc.channel(id)) {
-                            let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
+                            match outbound {
+                                file_transfer::FileOutbound::Json(reply) => {
+                                    let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
+                                }
+                                file_transfer::FileOutbound::Chunk(bytes) => {
+                                    let _ = channel.write(true, &bytes);
+                                }
+                            }
                         }
                     }
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
@@ -486,9 +645,16 @@ impl HostSession {
                             let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
                         }
                     }
-                    Some(reply) = file_reply_rx.recv() => {
+                    Some(outbound) = file_reply_rx.recv() => {
                         if let Some(mut channel) = file_channel.and_then(|id| self.rtc.channel(id)) {
-                            let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
+                            match outbound {
+                                file_transfer::FileOutbound::Json(reply) => {
+                                    let _ = channel.write(false, &serde_json::to_vec(&reply).unwrap_or_default());
+                                }
+                                file_transfer::FileOutbound::Chunk(bytes) => {
+                                    let _ = channel.write(true, &bytes);
+                                }
+                            }
                         }
                     }
                     r = self.transport.recv_media(&mut media_buf) => { self.feed(r?, &media_buf).await?; }
@@ -499,6 +665,8 @@ impl HostSession {
                 }
             }
         }
+        // 确定性排空输入队列并 join worker：run() 返回后调用方即可断言全部输入已注入。
+        input.shutdown();
         Ok(())
     }
 

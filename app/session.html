@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RPDesk 远程会话</title>
+  </head>
+  <body class="session-body">
+    <svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+      <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></symbol>
+      <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="m16 9 5 6m0-6-5 6"/></symbol>
+      <symbol id="i-clipboard" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="16" rx="2"/><path d="M9 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1H9z"/><path d="M9 12h6m-6 4h4"/></symbol>
+      <symbol id="i-sync" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.5 9a7.5 7.5 0 0 1 12.7-2L20 12M4 12l1.8 5A7.5 7.5 0 0 0 18.5 15"/></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M12 11v6m-3-3h6"/></symbol>
+      <symbol id="i-cursor" viewBox="0 0 24 24"><path d="m5 3 14 8-6 1.5L9.5 19z"/></symbol>
+      <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M6.5 6.5a8 8 0 1 0 11 0"/></symbol>
+      <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 18a8 8 0 1 1 16 0"/><path d="m12 14 4-4"/><circle cx="12" cy="14" r="1.6"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 5-4 8-8 10-4-2-8-5-8-10V6z"/><path d="m9 12 2 2 4-5"/></symbol>
+      <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+      <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+      <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></symbol>
+      <symbol id="i-expand" viewBox="0 0 24 24"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/></symbol>
+      <symbol id="i-compress" viewBox="0 0 24 24"><path d="M3 8h5V3m13 5h-5V3M8 21v-5H3m13 5v-5h5"/></symbol>
+      <symbol id="i-resize" viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></symbol>
+      <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/><path d="M7 6.5h.01M10 6.5h.01"/></symbol>
+      <symbol id="i-fm-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+      <symbol id="i-fm-folder-plus" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v5m-2.5-2.5h5"/></symbol>
+      <symbol id="i-fm-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></symbol>
+      <symbol id="i-fm-home" viewBox="0 0 24 24"><path d="m3 11 9-8 9 8"/><path d="M5 10v10h14V10"/><path d="M9 20v-6h6v6"/></symbol>
+      <symbol id="i-fm-up" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+      <symbol id="i-fm-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14-5.3L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14 5.3L20 16"/><path d="M20 20v-4h-4"/></symbol>
+      <symbol id="i-fm-external" viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></symbol>
+      <symbol id="i-fm-upload" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></symbol>
+      <symbol id="i-fm-download" viewBox="0 0 24 24"><path d="M12 4v12m-5-5 5 5 5-5"/><path d="M4 19h16"/></symbol>
+    </svg>
+
+    <div id="session-stage" class="session-stage" hidden>
+      <div class="video-wrap">
+        <video id="screen" autoplay playsinline muted></video>
+      </div>
+
+      <div id="session-toolbar" class="floating-toolbar" role="toolbar" aria-label="远程会话工具栏">
+        <div class="tb-cluster tb-status">
+          <span class="tb-state-dot" id="tb-state-dot"></span>
+          <span id="sessioninfo" class="tb-title">连接中</span>
+        </div>
+
+        <div class="tb-cluster">
+          <label class="tb-field">
+            <svg class="tb-icon" aria-hidden="true"><use href="#i-gauge"/></svg>
+            <span class="tb-label">画质</span>
+            <select id="session-quality" aria-label="会话画质">
+              <option value="smooth">流畅</option>
+              <option value="balanced">均衡</option>
+              <option value="high">高清</option>
+            </select>
+          </label>
+          <button id="display-menu-button" class="tb-button" type="button"
+                  title="显示设置：缩放模式、远程分辨率、窗口适配与全屏"
+                  aria-haspopup="menu" aria-expanded="false" aria-controls="display-menu">
+            <svg class="tb-icon" aria-hidden="true"><use href="#i-monitor"/></svg>
+            <span>显示</span>
+            <svg class="tb-caret" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+          </button>
+        </div>
+
+        <div class="tb-cluster">
+          <button id="mute" class="tb-button" type="button" title="静音远程声音" aria-pressed="false">
+            <svg class="tb-icon" aria-hidden="true"><use id="mute-icon" href="#i-volume"/></svg>
+            <span id="mute-label" class="tb-optional">静音</span>
+          </button>
+          <button id="send-clipboard" class="tb-button" type="button" title="把本机剪贴板文本发送到远程">
+            <svg class="tb-icon" aria-hidden="true"><use href="#i-clipboard"/></svg>
+            <span class="tb-optional">发送剪贴板</span>
+          </button>
+          <label class="tb-check" title="与远程自动同步文本剪贴板">
+            <input id="sync-clipboard" type="checkbox" />
+            <svg class="tb-icon" aria-hidden="true"><use href="#i-sync"/></svg>
+            <span class="tb-optional">自动同步</span>
+          </label>
+        </div>
+
+        <div class="tb-cluster">
+          <button id="open-file-manager" class="tb-button" type="button" disabled title="双向文件传输：浏览本机与远程目录、选择保存位置">
+            <svg class="tb-icon" aria-hidden="true"><use href="#i-file"/></svg>
+            <span class="tb-optional">文件传输</span>
+          </button>
+        </div>
+
+        <div class="tb-cluster tb-cluster-end">
+          <button id="fullscreen-button" class="tb-button tb-icon-only" type="button"
+                  title="全屏（Ctrl+Cmd+F）" aria-label="全屏" aria-pressed="false">
+            <svg class="tb-icon" aria-hidden="true"><use id="fullscreen-icon" href="#i-expand"/></svg>
+          </button>
+          <button id="release-input" class="tb-button" type="button" title="释放捕获的键鼠输入（Ctrl+Shift+Esc）">
+            <svg class="tb-icon" aria-hidden="true"><use href="#i-cursor"/></svg>
+            <span class="tb-optional">释放输入</span>
+          </button>
+          <button id="disconnect" class="tb-button tb-danger" type="button" title="断开并关闭会话窗口">
+            <svg class="tb-icon" aria-hidden="true"><use href="#i-power"/></svg>
+            <span>断开</span>
+          </button>
+          <button id="toolbar-collapse" class="tb-button tb-icon-only" type="button" title="收起工具栏到屏幕边缘" aria-label="收起工具栏">
+            <svg class="tb-icon" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="display-menu" class="display-menu" role="menu" aria-label="显示设置" hidden>
+        <div class="dm-section">
+          <div class="dm-title">缩放模式</div>
+          <button type="button" class="dm-item" role="menuitemradio" data-fit="contain" aria-checked="true">
+            <span>适应窗口（保持比例）</span>
+            <svg class="dm-check" aria-hidden="true"><use href="#i-check"/></svg>
+          </button>
+          <button type="button" class="dm-item" role="menuitemradio" data-fit="actual" aria-checked="false">
+            <span>原始尺寸（1:1，可滚动）</span>
+            <svg class="dm-check" aria-hidden="true"><use href="#i-check"/></svg>
+          </button>
+          <button type="button" class="dm-item" role="menuitemradio" data-fit="fill" aria-checked="false">
+            <span>拉伸填满（忽略比例）</span>
+            <svg class="dm-check" aria-hidden="true"><use href="#i-check"/></svg>
+          </button>
+        </div>
+        <div class="dm-section">
+          <div class="dm-title">远程屏幕与分辨率</div>
+          <label id="session-display-row" class="dm-row" hidden>
+            <span>显示器</span>
+            <select id="session-display" aria-label="远程屏幕"></select>
+          </label>
+          <label class="dm-row">
+            <span>分辨率</span>
+            <select id="session-resolution" aria-label="远程分辨率">
+              <option value="">等待画面…</option>
+            </select>
+          </label>
+          <p id="resolution-hint" class="dm-hint"></p>
+        </div>
+        <div class="dm-section">
+          <button id="adapt-size" type="button" class="dm-item" role="menuitem">
+            <svg class="tb-icon" aria-hidden="true"><use href="#i-resize"/></svg>
+            <span>窗口适配远程画面</span>
+          </button>
+          <button id="fullscreen-menu" type="button" class="dm-item" role="menuitem">
+            <svg class="tb-icon" aria-hidden="true"><use id="fullscreen-menu-icon" href="#i-expand"/></svg>
+            <span id="fullscreen-menu-label">进入全屏</span>
+          </button>
+        </div>
+      </div>
+
+      <button id="toolbar-edge-tab" class="toolbar-edge-tab" type="button" hidden title="展开会话工具栏" aria-label="展开会话工具栏">
+        <svg class="icon" aria-hidden="true"><use href="#i-panel"/></svg>
+        <span class="edge-tab-label">工具栏</span>
+        <svg class="icon edge-tab-chevron" aria-hidden="true"><use href="#i-chevron-left"/></svg>
+      </button>
+
+      <div id="session-stats" class="session-hud" aria-live="off"></div>
+    </div>
+
+    <div id="connect-overlay" class="session-overlay">
+      <div class="overlay-card" role="dialog" aria-modal="true" aria-labelledby="overlay-title">
+        <div id="overlay-spinner" class="spinner" aria-hidden="true"></div>
+        <div id="overlay-error-icon" class="overlay-error-icon" hidden>
+          <svg class="icon"><use href="#i-close"/></svg>
+        </div>
+        <h1 id="overlay-title">正在连接远程桌面</h1>
+        <p id="overlay-target" class="overlay-target"></p>
+        <p id="viewerstatus" class="overlay-status" role="status" aria-live="polite">正在建立安全连接…</p>
+        <div class="overlay-actions">
+          <button id="cancel-connect" class="secondary-button" type="button">取消连接</button>
+          <button id="overlay-close" class="primary-button" type="button" hidden>关闭窗口</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="file-manager-overlay" class="fm-overlay" hidden></div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script type="module" src="/src/session.ts"></script>
+  </body>
+</html>
