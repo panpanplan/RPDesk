@@ -236,6 +236,13 @@
                     </div>
                     <p id="fixed-status" class="feedback settings-inline-status" role="status">启用后生成随机密码，替代一次性验证码。</p>
 
+                    <div class="setting-subhead"><h3>同账号免密</h3></div>
+                    <div class="setting-row">
+                      <div class="setting-meta"><label for="same-account-free">允许同账号绑定设备免密连接本机</label><small>开启且本机登录账号后，账号内已绑定设备无需验证码即可接入；校验不通过仍可使用验证码。仅建议在受信任的信令服务器（WSS 或本机回环）下开启。</small></div>
+                      <label class="switch setting-control"><input id="same-account-free" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <p id="same-account-status" class="feedback settings-inline-status" role="status">需在「账号与设备」登录账号并把本机绑定到该账号后生效。</p>
+
                     <div class="setting-subhead"><h3>访问审计</h3></div>
                     <div class="setting-actions"><button id="show-access-log" class="secondary-button" type="button">查看访问记录</button></div>
                     <ul id="access-log" class="access-log" hidden></ul>

@@ -41,6 +41,15 @@ pub fn save_remote_display_switch(app: tauri::AppHandle, enabled: bool) -> Resul
     write_flag(&app, "remote-display-switch.txt", enabled)
 }
 
+pub fn same_account_free(app: &tauri::AppHandle) -> bool { read_flag(app, "same-account-free.txt") }
+
+#[tauri::command]
+pub fn get_same_account_free(app: tauri::AppHandle) -> bool { same_account_free(&app) }
+#[tauri::command]
+pub fn save_same_account_free(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    write_flag(&app, "same-account-free.txt", enabled)
+}
+
 pub fn server_url(app: &tauri::AppHandle) -> String {
     std::env::var("RD_SERVER").ok().or_else(|| {
         std::fs::read_to_string(path(app).ok()?).ok().filter(|s| valid_url(s.trim()))

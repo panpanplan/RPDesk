@@ -218,6 +218,7 @@ pub fn run() {
             settings::get_clipboard_receive, settings::save_clipboard_receive, read_clipboard_text,
             write_clipboard_text, read_optional_clipboard_text, settings::get_clipboard_share, settings::save_clipboard_share,
             settings::get_remote_display_switch, settings::save_remote_display_switch,
+            settings::get_same_account_free, settings::save_same_account_free,
             settings::get_file_receive, settings::save_file_receive,
             settings::get_displays, settings::save_display,
             get_fixed_access, set_fixed_access, copy_fixed_secret,

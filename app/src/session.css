@@ -141,6 +141,9 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
   left: 12px;
   bottom: 12px;
   max-width: calc(100vw - 24px);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   font-size: 11.5px;
   letter-spacing: .02em;
   color: #c6d3ee;
@@ -154,6 +157,24 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
   -webkit-backdrop-filter: blur(10px);
 }
 .session-hud:empty { display: none; }
+.session-hud-main { white-space: nowrap; }
+.session-hud-sub {
+  color: #8fa3c8;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+.session-decoder {
+  display: inline-block;
+  border-radius: 4px;
+  padding: 0 5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.session-decoder.is-hardware { color: #5fe3a1; background: rgba(46, 160, 105, .18); }
+.session-decoder.is-software { color: #ffd166; background: rgba(190, 140, 30, .18); }
+.session-decoder.is-unknown,
+.session-decoder.is-system { color: #aebbd6; background: rgba(148, 178, 255, .12); }
+.session-decoder-raw { color: #8fa3c8; }
 
 /* ---------- 连接状态遮罩 ---------- */
 .session-overlay {

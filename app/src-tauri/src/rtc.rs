@@ -26,6 +26,11 @@ struct HostReg {
     cand_tx: HashMap<String, mpsc::UnboundedSender<String>>,
 }
 
+/// 来源设备 ID 是否在本账号绑定设备列表中（同账号免密的核心判定，抽成纯函数便于单测）。
+fn peer_bound_to_account(devices: &[rd_protocol::signaling::AccountDevice], peer: &str) -> bool {
+    devices.iter().any(|device| device.id == peer)
+}
+
 struct Inner {
     my_id: Option<String>,
     code: String,
@@ -46,6 +51,9 @@ struct Inner {
     viewer_session: Option<String>,
     auth_fails: u32,
     auth_window: Instant,
+    /// 本端信令连接上是否已通过账号登录/注册（AccountReply Profile 置位，Logout Done 清除）。
+    /// 仅用于同账号免密开关的快速前置判断；最终信任以 AccountAction::List 实时结果为准。
+    account_logged_in: bool,
 }
 
 impl Inner {
@@ -64,7 +72,7 @@ pub struct Manager {
     inner: Arc<Mutex<Inner>>,
     out_tx: mpsc::UnboundedSender<ClientMessage>,
     host_reg: Arc<Mutex<HostReg>>,
-    account_pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<AccountData, String>>>>,
+    account_pending: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<AccountData, String>>>>>,
     account_transport: AtomicBool,
 }
 
@@ -138,10 +146,11 @@ impl Manager {
                 viewer_session: None,
                 auth_fails: 0,
                 auth_window: Instant::now(),
+                account_logged_in: false,
             })),
             out_tx,
             host_reg: Arc::new(Mutex::new(HostReg::default())),
-            account_pending: Mutex::new(HashMap::new()),
+            account_pending: Arc::new(Mutex::new(HashMap::new())),
             account_transport: AtomicBool::new(false),
         }
     }
@@ -372,6 +381,15 @@ impl Manager {
     pub fn on_message(&self, msg: ServerMessage, app: &AppHandle) {
         match msg {
             ServerMessage::AccountReply { request_id, result } => {
+                match &result {
+                    Ok(AccountData::Profile { .. }) => {
+                        self.inner.lock().unwrap().account_logged_in = true;
+                    }
+                    Ok(AccountData::Done) => {
+                        self.inner.lock().unwrap().account_logged_in = false;
+                    }
+                    _ => {}
+                }
                 if let Some(tx) = self.account_pending.lock().unwrap().remove(&request_id) {
                     let _ = tx.send(result);
                 }
@@ -404,13 +422,22 @@ impl Manager {
                     });
                     return;
                 }
-                inner.host_pending.insert(session.clone(), HostPending { nonce: nonce.clone(), created: Instant::now(), peer: Some(from) });
+                inner.host_pending.insert(session.clone(), HostPending { nonce: nonce.clone(), created: Instant::now(), peer: Some(from.clone()) });
                 drop(inner);
                 let _ = app.emit("host://incoming", SessionPayload { session: session.clone() });
-                self.send(ClientMessage::Relay {
-                    session: session.clone(),
-                    message: Box::new(ServerMessage::Challenge { session, nonce }),
-                });
+                // 同账号免密：开关开启 + 本连接已登录账号 + 安全传输（WSS/回环）时，
+                // 先做账号绑定校验，校验未决前不发 Challenge，避免空验证码 Auth 抢跑导致会话被关。
+                let passwordless_armed = crate::settings::same_account_free(app)
+                    && self.inner.lock().unwrap().account_logged_in
+                    && self.account_transport.load(Ordering::Relaxed);
+                if passwordless_armed {
+                    self.spawn_same_account_check(session, from);
+                } else {
+                    self.send(ClientMessage::Relay {
+                        session: session.clone(),
+                        message: Box::new(ServerMessage::Challenge { session, nonce }),
+                    });
+                }
             }
             ServerMessage::Challenge { session, nonce } => {
                 let code = self.inner.lock().unwrap().viewer_code.get(&session).cloned();
@@ -464,8 +491,71 @@ impl Manager {
         }
     }
 
+    /// 同账号免密：实时拉取本账号绑定设备列表，来源设备在列表中则直接回 AuthResult ok；
+    /// 未登录/超时/列表失败/设备不匹配时补发 Challenge，安全回退到验证码流程。
+    fn spawn_same_account_check(&self, session: String, peer: String) {
+        let request_id = gen_nonce();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.account_pending.lock().unwrap().insert(request_id.clone(), tx);
+        let cleanup_id = request_id.clone();
+        let account_pending = self.account_pending.clone();
+        let inner = self.inner.clone();
+        let out_tx = self.out_tx.clone();
+        tokio::spawn(async move {
+            let allowed = match tokio::time::timeout(Duration::from_secs(3), rx).await {
+                Ok(Ok(Ok(AccountData::Devices { devices }))) => peer_bound_to_account(&devices, &peer),
+                _ => false,
+            };
+            account_pending.lock().unwrap().remove(&cleanup_id);
+
+            let mut guard = inner.lock().unwrap();
+            if !guard.host_pending.contains_key(&session) {
+                // 会话已关闭或被清理：放弃放行，避免向失效会话写授权。
+                return;
+            }
+            if allowed {
+                guard.host_pending.remove(&session);
+                guard.host_authorized.insert(session.clone(), Instant::now());
+                let audit_path = guard.audit_path.clone();
+                drop(guard);
+                if let Some(path) = audit_path {
+                    if let Err(error) = crate::audit::record(&path, &peer, true) {
+                        eprintln!("访问记录写入失败: {error}");
+                    }
+                }
+                let result_session = session.clone();
+                let _ = out_tx.send(ClientMessage::Relay {
+                    session,
+                    message: Box::new(ServerMessage::AuthResult {
+                        session: result_session,
+                        ok: true,
+                        reason: None,
+                    }),
+                });
+            } else {
+                let nonce = guard.host_pending.get(&session).map(|p| p.nonce.clone());
+                drop(guard);
+                if let Some(nonce) = nonce {
+                    let challenge_session = session.clone();
+                    let _ = out_tx.send(ClientMessage::Relay {
+                        session,
+                        message: Box::new(ServerMessage::Challenge { session: challenge_session, nonce }),
+                    });
+                }
+            }
+        });
+        self.send(ClientMessage::Account {
+            request_id,
+            action: AccountAction::List,
+        });
+    }
+
     fn handle_auth(&self, session: String, response: String) {
         let mut inner = self.inner.lock().unwrap();
+        // 免密校验已放行（host_authorized）后，迟到/重复的 Auth 不应再回失败并触发关会话。
+        if !inner.host_pending.contains_key(&session) && inner.host_authorized.contains_key(&session) {
+            return;
+        }
         if inner.auth_window.elapsed() > Duration::from_secs(60) {
             inner.auth_fails = 0;
             inner.auth_window = Instant::now();
@@ -480,7 +570,18 @@ impl Manager {
                 },
             None => false,
         };
-        if !ok {
+        // 免密发起方在回退 Challenge 后会提交空验证码响应；这类失败是预期的流程回退，
+        // 不计入暴力破解锁定，避免误点 5 次后连累正常验证码连接。
+        let empty_attempt = inner
+            .host_pending
+            .get(&session)
+            .map(|p| {
+                use subtle::ConstantTimeEq;
+                let empty_expected = auth_response("", &p.nonce);
+                bool::from(empty_expected.as_bytes().ct_eq(response.as_bytes()))
+            })
+            .unwrap_or(false);
+        if !ok && !empty_attempt {
             inner.auth_fails += 1;
         }
         let locked = inner.auth_fails >= 5;
@@ -804,5 +905,58 @@ mod tests {
         };
         manager.handle_auth("session".into(), auth_response(&code, &nonce));
         assert!(!manager.inner.lock().unwrap().claim_host("session"));
+    }
+
+    #[test]
+    fn peer_binding_check_matches_only_listed_device_id() {
+        let devices = vec![
+            rd_protocol::signaling::AccountDevice {
+                id: "111222333".into(), name: "mac-mini".into(), online: true, current: true,
+            },
+            rd_protocol::signaling::AccountDevice {
+                id: "444555666".into(), name: "win-tv".into(), online: false, current: false,
+            },
+        ];
+        assert!(peer_bound_to_account(&devices, "444555666"));
+        assert!(!peer_bound_to_account(&devices, "999888777"));
+        assert!(!peer_bound_to_account(&[], "111222333"));
+    }
+
+    #[test]
+    fn late_auth_after_passwordless_approval_is_ignored() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = Manager::new(tx);
+        // 免密放行后的状态：pending 已移除，authorized 存在。
+        manager.inner.lock().unwrap().host_authorized.insert("session".into(), Instant::now());
+        manager.handle_auth("session".into(), "stale-response".into());
+        // 不应回任何 AuthResult（否则服务器会按 ok:false 关闭已授权会话）。
+        assert!(rx.try_recv().is_err());
+        assert!(manager.inner.lock().unwrap().host_authorized.contains_key("session"));
+    }
+
+    #[test]
+    fn empty_code_fallback_failure_does_not_count_toward_lockout() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let manager = Manager::new(tx);
+        let nonce = gen_nonce();
+        manager.inner.lock().unwrap().host_pending.insert(
+            "session".into(),
+            HostPending { peer: Some("111222333".into()), nonce: nonce.clone(), created: Instant::now() },
+        );
+        // 免密发起方在回退 Challenge 后提交的空验证码响应。
+        manager.handle_auth("session".into(), auth_response("", &nonce));
+        assert_eq!(manager.inner.lock().unwrap().auth_fails, 0);
+        assert!(!manager.inner.lock().unwrap().host_authorized.contains_key("session"));
+        let msg = rx.try_recv().expect("should still reply AuthResult bad_code");
+        match msg {
+            ClientMessage::Relay { message, .. } => match *message {
+                ServerMessage::AuthResult { ok, reason, .. } => {
+                    assert!(!ok);
+                    assert_eq!(reason.as_deref(), Some("bad_code"));
+                }
+                other => panic!("unexpected server message: {other:?}"),
+            },
+            other => panic!("unexpected client message: {other:?}"),
+        }
     }
 }

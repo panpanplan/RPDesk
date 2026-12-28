@@ -57,9 +57,14 @@ settingsNav.addEventListener("click", (event) => {
 });
 
 initAccount((id) => {
-  showWorkspace("connect");
-  target.value = formatId(id);
-  remotecode.focus();
+  // 账号设备页的「连接」：以空验证码一键打开会话窗口，走被控端同账号免密校验。
+  // 若会话窗口已存在/打开失败，则回退到主表单回填识别码，由用户手动输入验证码。
+  invoke("open_session_window", { target: id, code: "" }).catch((error: unknown) => {
+    showWorkspace("connect");
+    target.value = formatId(id);
+    remotecode.focus();
+    toast(`未能发起免密连接：${String(error)}。可输入验证码后连接。`);
+  });
 });
 
 let toastTimer: ReturnType<typeof setTimeout>;
@@ -315,6 +320,32 @@ $("confirm-rotate").addEventListener("click", async () => {
     fixedStatus.textContent = "密码已重新生成，旧密码已失效。";
   } catch (error) { fixedStatus.textContent = String(error); }
   finally { rotateFixed.disabled = !fixedAccess.checked; }
+});
+
+/* ---------------- 设置：同账号免密 ---------------- */
+
+const sameAccountFree = $<HTMLInputElement>("same-account-free");
+const sameAccountStatus = $<HTMLElement>("same-account-status");
+sameAccountFree.disabled = true;
+invoke<boolean>("get_same_account_free").then((enabled) => {
+  sameAccountFree.checked = enabled;
+  sameAccountFree.disabled = false;
+  sameAccountStatus.textContent = enabled
+    ? "已开启：本机登录账号后，账号内已绑定设备可免密连入；校验不通过仍需验证码。"
+    : "需在「账号与设备」登录账号并把本机绑定到该账号后生效。";
+}).catch((error) => { sameAccountStatus.textContent = String(error); });
+sameAccountFree.addEventListener("change", async () => {
+  const enabled = sameAccountFree.checked;
+  sameAccountFree.disabled = true;
+  try {
+    await invoke("save_same_account_free", { enabled });
+    sameAccountStatus.textContent = enabled
+      ? "已保存并生效：同账号绑定设备可免密连接本机。"
+      : "已关闭，所有连接均需验证码或固定密码。";
+  } catch (error) {
+    sameAccountFree.checked = !enabled;
+    sameAccountStatus.textContent = String(error);
+  } finally { sameAccountFree.disabled = false; }
 });
 
 /* ---------------- 设置：访问记录 ---------------- */

@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import "./session.css";
 import { sendFile } from "./file-transfer";
 import { hasLocalChange, shouldApplyRemote } from "./clipboard-sync";
-import { formatId } from "./format";
+import { formatId, classifyDecoder, lossPercent, formatJitter, authFailureMessage } from "./format";
 import { rememberPeer } from "./history";
 
 const $ = <T extends Element>(id: string) => document.getElementById(id) as unknown as T;
@@ -106,6 +106,8 @@ const savedQuality = localStorage.getItem("defaultQuality") ?? "balanced";
 sessionQuality.value = qualities.includes(savedQuality) ? savedQuality : "balanced";
 
 let pendingTarget: string | null = null;
+// 本次会话窗口是否以空验证码（同账号免密一键直连）发起，用于认证失败文案。
+let passwordlessLaunch = false;
 let requestTimer: ReturnType<typeof setTimeout> | undefined;
 
 function finishRequest() {
@@ -554,12 +556,22 @@ function teardown(endedMessage?: string) {
   currentSession = null;
   previousStats = null;
   sessionStats.textContent = "";
+  sessionStats.title = "";
   if (endedMessage) showOverlay("error", "会话已结束", endedMessage);
 }
 
 /* ---------------- 实时统计 ---------------- */
 
-let previousStats: { bytes: number; frames: number; time: number } | null = null;
+interface StatsBaseline {
+  bytes: number;
+  frames: number;
+  dropped: number;
+  lost: number;
+  received: number;
+  time: number;
+}
+
+let previousStats: StatsBaseline | null = null;
 let statsBusy = false;
 setInterval(async () => {
   const connection = pc;
@@ -577,15 +589,64 @@ setInterval(async () => {
       if (s.type === "candidate-pair" && s.state === "succeeded" && s.nominated) pair = s;
     });
     if (!inbound) return;
-    const now = { bytes: inbound.bytesReceived ?? 0, frames: inbound.framesDecoded ?? 0, time: inbound.timestamp };
+    const now: StatsBaseline = {
+      bytes: Number(inbound.bytesReceived) || 0,
+      frames: Number(inbound.framesDecoded) || 0,
+      dropped: Number(inbound.framesDropped) || 0,
+      lost: Number(inbound.packetsLost) || 0,
+      received: Number(inbound.packetsReceived) || 0,
+      time: Number(inbound.timestamp) || performance.now(),
+    };
     const elapsed = previousStats ? (now.time - previousStats.time) / 1000 : 0;
     const kbps = elapsed > 0 ? Math.max(0, (now.bytes - previousStats!.bytes) * 8 / elapsed / 1000) : 0;
     const fps = elapsed > 0 ? Math.max(0, (now.frames - previousStats!.frames) / elapsed) : 0;
+    const droppedDelta = previousStats ? Math.max(0, now.dropped - previousStats.dropped) : 0;
+    const lostDelta = previousStats ? Math.max(0, now.lost - previousStats.lost) : 0;
+    const receivedDelta = previousStats ? Math.max(0, now.received - previousStats.received) : 0;
+    const dropFps = elapsed > 0 ? droppedDelta / elapsed : 0;
+    const loss = lossPercent(lostDelta, receivedDelta);
+    const jitter = formatJitter(inbound.jitter);
+    const pli = Number(inbound.pliCount) || 0;
+    const nack = Number(inbound.nackCount) || 0;
     const local = pair && report.get(pair.localCandidateId);
     const remote = pair && report.get(pair.remoteCandidateId);
     const path = local?.candidateType === "relay" || remote?.candidateType === "relay" ? "中继" : pair ? "直连" : "未知";
     const rtt = typeof pair?.currentRoundTripTime === "number" ? `${Math.round(pair.currentRoundTripTime * 1000)} ms` : "—";
-    sessionStats.textContent = `${video.videoWidth}×${video.videoHeight} · ${fps.toFixed(1)} fps · ${Math.round(kbps)} kbps · RTT ${rtt} · ${path}`;
+
+    // 解码后端来自 WebRTC 内部统计；Web 标准不允许页面选择或切换解码器。
+    const decoder = classifyDecoder({
+      decoderImplementation: inbound.decoderImplementation,
+      powerEfficientDecoder: inbound.powerEfficientDecoder,
+    });
+    sessionStats.title = decoder.raw
+      ? `解码器实现：${decoder.raw}\n解码由系统 WebView/WebRTC 提供，页面无法切换解码器`
+      : "解码由系统 WebView/WebRTC 提供；当前 WebView 未暴露解码器实现信息，页面无法切换解码器";
+
+    sessionStats.replaceChildren();
+    const main = document.createElement("span");
+    main.className = "session-hud-main";
+    main.append(document.createTextNode(
+      `${video.videoWidth}×${video.videoHeight} · ${fps.toFixed(1)} fps · ${Math.round(kbps)} kbps · `,
+    ));
+    const badge = document.createElement("span");
+    badge.className = `session-decoder is-${decoder.kind}`;
+    badge.textContent = decoder.badge;
+    main.append(badge);
+    if (decoder.raw) {
+      const rawLabel = decoder.raw.length > 24 ? `${decoder.raw.slice(0, 24)}…` : decoder.raw;
+      const rawEl = document.createElement("span");
+      rawEl.className = "session-decoder-raw";
+      rawEl.textContent = ` ${rawLabel}`;
+      rawEl.title = decoder.raw;
+      main.append(rawEl);
+    }
+    main.append(document.createTextNode(` · RTT ${rtt} · ${path}`));
+
+    const sub = document.createElement("span");
+    sub.className = "session-hud-sub";
+    sub.textContent = `丢帧 ${dropFps.toFixed(1)}/s（累计 ${now.dropped}） · 丢包 ${loss.toFixed(1)}% · jitter ${jitter} · PLI ${pli} · NACK ${nack}`;
+    sessionStats.append(main, sub);
+
     previousStats = now;
   } catch { /* 会话关闭期间统计可能不可用 */ }
   finally { statsBusy = false; }
@@ -660,10 +721,7 @@ listen<{ session: string; ok: boolean; reason?: string }>("sig://auth_result", a
     }
   } else {
     finishRequest();
-    const reason = e.payload.reason === "too_many_attempts"
-      ? "认证失败次数过多，请稍后再试"
-      : `认证失败：${e.payload.reason ?? "验证码错误"}`;
-    showFatal(reason);
+    showFatal(authFailureMessage(e.payload.reason, passwordlessLaunch));
   }
 });
 listen<{ session: string; sdp: string; kind: string }>("sig://signal", async (e) => {
@@ -699,10 +757,12 @@ async function bootstrap() {
     showFatal(`读取连接参数失败：${String(error)}`);
     return;
   }
-  if (!launch || !/^\d{9}$/.test(launch.target) || !launch.code) {
+  if (!launch || !/^\d{9}$/.test(launch.target) || typeof launch.code !== "string") {
     showFatal("缺少有效的连接参数，请回到主窗口重新发起连接。");
     return;
   }
+  // 空验证码表示从「同账号设备」一键免密发起；若被控端未放行，会收到 bad_code 并给出回退指引。
+  passwordlessLaunch = launch.code === "";
   overlayTarget.textContent = formatId(launch.target);
   document.title = `RPDesk · ${formatId(launch.target)}`;
   startRequest(launch.target, launch.code);
@@ -721,16 +781,24 @@ if (new URLSearchParams(location.search).has("debug")) {
     if (!pc) { dbg.textContent = "no-pc"; return; }
     let frames = 0;
     let level = -1;
+    let dec = "n/a";
+    let dropped = 0;
+    let lost = 0;
     const vw = video.videoWidth;
     const stats = await pc.getStats();
     stats.forEach((s: any) => {
-      if (s.type === "inbound-rtp" && s.kind === "video") frames = Math.max(frames, s.framesDecoded ?? 0);
+      if (s.type === "inbound-rtp" && s.kind === "video") {
+        frames = Math.max(frames, s.framesDecoded ?? 0);
+        if (typeof s.decoderImplementation === "string" && s.decoderImplementation) dec = s.decoderImplementation;
+        dropped = Number(s.framesDropped) || 0;
+        lost = Number(s.packetsLost) || 0;
+      }
       if (s.type === "inbound-rtp" && s.kind === "audio") level = Math.max(level, s.audioLevel ?? -1);
     });
     const now = performance.now();
     const fps = ((frames - lastFrames) * 1000 / (now - lastT)).toFixed(1);
     lastFrames = frames;
     lastT = now;
-    dbg.textContent = `vw=${vw} fps=${fps} frames=${frames} lvl=${level.toFixed(3)} amuted=${remoteAudio?.muted}`;
+    dbg.textContent = `vw=${vw} fps=${fps} frames=${frames} dec=${dec} drop=${dropped} lost=${lost} lvl=${level.toFixed(3)} amuted=${remoteAudio?.muted}`;
   }, 1000);
 }
