@@ -86,12 +86,74 @@ fn open_session_window(
     manager.prepare_session_launch(target, code);
     WebviewWindowBuilder::new(&app, "session", WebviewUrl::App("session.html".into()))
         .title("RPDesk 远程会话")
-        .inner_size(1180.0, 760.0)
-        .min_inner_size(900.0, 600.0)
+        .inner_size(1280.0, 800.0)
+        .min_inner_size(640.0, 420.0)
         .resizable(true)
         .build()
         .map_err(|e| format!("创建会话窗口失败: {e}"))?;
     Ok(())
+}
+
+/// 切换/查询会话窗口原生全屏。fullscreen=None 时只查询当前状态。
+#[tauri::command]
+fn session_set_fullscreen(app: tauri::AppHandle, fullscreen: Option<bool>) -> Result<bool, String> {
+    let window = app.get_webview_window("session").ok_or("会话窗口不存在")?;
+    if let Some(next) = fullscreen {
+        window.set_fullscreen(next).map_err(|e| format!("切换全屏失败: {e}"))?;
+    }
+    window.is_fullscreen().map_err(|e| format!("读取全屏状态失败: {e}"))
+}
+
+/// 按远程画面的物理像素调整会话窗口客户区（RustDesk「适配窗口大小」）。
+/// 超出当前显示器工作区时等比钳制，并补偿标题栏/边框尺寸，最后居中。
+#[tauri::command]
+fn session_adjust_size(
+    app: tauri::AppHandle,
+    video_width: u32,
+    video_height: u32,
+) -> Result<(u32, u32), String> {
+    use tauri::{PhysicalSize, Size};
+    if video_width == 0 || video_height == 0 {
+        return Err("远程画面尚未就绪".into());
+    }
+    let window = app.get_webview_window("session").ok_or("会话窗口不存在")?;
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .ok_or("未找到会话窗口所在显示器")?;
+    let screen = monitor.size();
+    // 预留标题栏、窗口边距与 Dock 的保守空间（物理像素），避免窗口顶满屏幕。
+    let max_width = screen.width.saturating_sub(24).max(320);
+    let max_height = screen.height.saturating_sub(84).max(240);
+    let mut target_w = video_width;
+    let mut target_h = video_height;
+    if target_w > max_width || target_h > max_height {
+        let ratio = (max_width as f64 / target_w as f64)
+            .min(max_height as f64 / target_h as f64);
+        target_w = (target_w as f64 * ratio).round() as u32;
+        target_h = (target_h as f64 * ratio).round() as u32;
+    }
+    let target = PhysicalSize::new(target_w.max(320), target_h.max(240));
+    window
+        .set_size(Size::Physical(target))
+        .map_err(|e| format!("调整窗口大小失败: {e}"))?;
+    // 不同平台 set_size 可能作用于外框或客户区：若首次设置后客户区明显不等于目标，
+    // 按 outer-inner 差值补偿一次（macOS 标题栏约 28pt）。
+    if let (Ok(inner), Ok(outer)) = (window.inner_size(), window.outer_size()) {
+        if inner.width.abs_diff(target.width) > 4 || inner.height.abs_diff(target.height) > 4 {
+            let chrome_w = outer.width.saturating_sub(inner.width);
+            let chrome_h = outer.height.saturating_sub(inner.height);
+            let _ = window.set_size(Size::Physical(PhysicalSize::new(
+                target.width + chrome_w,
+                target.height + chrome_h,
+            )));
+        }
+    }
+    let _ = window.center();
+    let inner = window.inner_size().map_err(|e| format!("读取窗口尺寸失败: {e}"))?;
+    Ok((inner.width, inner.height))
 }
 
 /// 会话窗口启动时拉取一次性连接参数。
@@ -215,6 +277,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_identity, get_code, get_state, account_action, refresh_code, viewer_request, viewer_signal, viewer_candidate, ice_servers, disconnect,
             open_session_window, take_session_launch, close_session_window,
+            session_set_fullscreen, session_adjust_size,
             permissions::permission_status, permissions::open_permission_settings,
             settings::get_server_url, settings::save_server_url,
             settings::get_clipboard_receive, settings::save_clipboard_receive, read_clipboard_text,

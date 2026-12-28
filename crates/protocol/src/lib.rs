@@ -12,11 +12,29 @@ pub struct DisplayChoice {
     pub primary: bool,
 }
 
+/// 被控端操作系统暴露的一种显示分辨率模式（不含缩放档位，按 WxH 去重）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<u32>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DisplayMessage {
     SelectDisplay { key: String },
-    DisplayState { displays: Vec<DisplayChoice>, selected: String, error: Option<String> },
+    /// 请求被控端把当前屏幕切换到指定的 OS 显示模式（临时生效，不写持久配置）。
+    SetDisplayMode { width: u32, height: u32 },
+    DisplayState {
+        displays: Vec<DisplayChoice>,
+        selected: String,
+        error: Option<String>,
+        /// 当前选中显示器支持的系统分辨率；为空表示平台/权限不支持枚举。
+        #[serde(default)]
+        modes: Vec<DisplayMode>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +49,9 @@ pub enum VideoQuality {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MediaCommand {
     Quality { quality: VideoQuality },
+    /// 观看端静音/取消静音远程声音。被控端在静音期间跳过 Opus 编码与发送，
+    /// 但继续排空采集缓冲，避免恢复时积压爆音。
+    AudioMute { muted: bool },
 }
 
 /// Text clipboard messages sent over the authenticated session channel.
@@ -126,5 +147,42 @@ mod tests {
     #[test]
     fn map_clamps_out_of_range() {
         assert_eq!(map_to_screen(-0.5, 2.0, 100, 100), (0, 99));
+    }
+
+    #[test]
+    fn display_mode_messages_use_snake_case_tag() {
+        let json = serde_json::to_string(&DisplayMessage::SetDisplayMode { width: 1280, height: 720 }).unwrap();
+        assert!(json.contains(r#""type":"set_display_mode""#), "{json}");
+        assert!(json.contains(r#""width":1280"#));
+        let back: DisplayMessage = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, DisplayMessage::SetDisplayMode { width: 1280, height: 720 }));
+
+        let state = DisplayMessage::DisplayState {
+            displays: vec![],
+            selected: "1".into(),
+            error: None,
+            modes: vec![DisplayMode { width: 1920, height: 1080, refresh: Some(60) }],
+        };
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(value["type"], "display_state");
+        assert_eq!(value["modes"][0]["width"], 1920);
+        // 旧版本对端发来的 display_state 没有 modes 字段时仍可反序列化（默认空列表）。
+        let legacy = serde_json::json!({
+            "type": "display_state", "displays": [], "selected": "1", "error": null
+        });
+        let parsed: DisplayMessage = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(parsed, DisplayMessage::DisplayState { modes, .. } if modes.is_empty()));
+    }
+
+    #[test]
+    fn media_commands_use_snake_case_tag() {
+        let mute = serde_json::to_string(&MediaCommand::AudioMute { muted: true }).unwrap();
+        assert_eq!(mute, r#"{"type":"audio_mute","muted":true}"#);
+        let back: MediaCommand = serde_json::from_str(&mute).unwrap();
+        assert!(matches!(back, MediaCommand::AudioMute { muted: true }));
+
+        let quality = serde_json::to_string(&MediaCommand::Quality { quality: VideoQuality::Balanced }).unwrap();
+        assert!(quality.contains(r#""type":"quality""#), "{quality}");
+        assert!(quality.contains(r#""quality":"balanced""#), "{quality}");
     }
 }

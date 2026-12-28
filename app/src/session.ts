@@ -5,6 +5,11 @@ import { mountFileManager } from "./file-manager-panel";
 import { hasLocalChange, shouldApplyRemote } from "./clipboard-sync";
 import { formatId, classifyDecoder, lossPercent, formatJitter, authFailureMessage } from "./format";
 import { rememberPeer } from "./history";
+import {
+  loadFitMode, saveFitMode, normalizeFitMode,
+  videoContentRect, normalizePoint, actualCssSize, resolutionOptions,
+  type FitMode,
+} from "./display-view";
 
 const $ = <T extends Element>(id: string) => document.getElementById(id) as unknown as T;
 
@@ -12,8 +17,19 @@ const video = $<HTMLVideoElement>("screen");
 const sessioninfo = $<HTMLSpanElement>("sessioninfo");
 const sessionQuality = $<HTMLSelectElement>("session-quality");
 const sessionStats = $<HTMLElement>("session-stats");
-const sessionDisplayLabel = $<HTMLElement>("session-display-label");
+const sessionDisplayRow = $<HTMLLabelElement>("session-display-row");
 const sessionDisplay = $<HTMLSelectElement>("session-display");
+const sessionResolution = $<HTMLSelectElement>("session-resolution");
+const resolutionHint = $<HTMLParagraphElement>("resolution-hint");
+const displayMenuButton = $<HTMLButtonElement>("display-menu-button");
+const displayMenu = $<HTMLDivElement>("display-menu");
+const adaptSizeButton = $<HTMLButtonElement>("adapt-size");
+const fullscreenButton = $<HTMLButtonElement>("fullscreen-button");
+const fullscreenIcon = $<SVGUseElement>("fullscreen-icon");
+const fullscreenMenuButton = $<HTMLButtonElement>("fullscreen-menu");
+const fullscreenMenuIcon = $<SVGUseElement>("fullscreen-menu-icon");
+const fullscreenMenuLabel = $<HTMLSpanElement>("fullscreen-menu-label");
+const fitButtons = Array.from(displayMenu.querySelectorAll<HTMLButtonElement>("[data-fit]"));
 const getClipboard = $<HTMLButtonElement>("send-clipboard");
 const syncClipboard = $<HTMLInputElement>("sync-clipboard");
 const viewerstatus = $<HTMLParagraphElement>("viewerstatus");
@@ -91,7 +107,8 @@ let currentSession: string | null = null;
 let remoteAudio: HTMLAudioElement | null = null;
 let audioMuted = false;
 let inputCaptured = false;
-// 鼠标移动按动画帧合帧：一帧内的多个 mousemove 只保留最新坐标。
+// 鼠标移动按动画帧合帧：一帧内的多个 mousemove 只保留最新的客户端原始坐标，
+// 归一化推迟到 rAF 回调（配合缓存的元素矩形，避免每个事件强制同步布局）。
 let pendingMouseMove: { x: number; y: number } | null = null;
 let mouseMoveRaf = 0;
 const pressedKeys = new Set<string>();
@@ -116,6 +133,213 @@ function sendQuality() {
   if (dc?.readyState === "open") dc.send(JSON.stringify({ type: "quality", quality: sessionQuality.value }));
 }
 sessionQuality.addEventListener("change", sendQuality);
+
+/* ---------------- 显示菜单：缩放 / 分辨率 / 窗口适配 / 全屏 ---------------- */
+
+let fitMode: FitMode = loadFitMode(localStorage);
+let displayMenuOpen = false;
+let resolutionPending = false;
+let resolutionTimer: ReturnType<typeof setTimeout> | undefined;
+let displayStateWatchdog: ReturnType<typeof setTimeout> | undefined;
+let displayStateReceived = false;
+let isFullscreen = false;
+let fullscreenQueryQueued = false;
+
+function layoutVideoSize() {
+  // 原始尺寸：video 元素显式取远程像素 / 本机 DPR，交给 .video-wrap 滚动。
+  if (fitMode === "actual" && video.videoWidth > 0 && video.videoHeight > 0) {
+    const size = actualCssSize(video.videoWidth, video.videoHeight, window.devicePixelRatio);
+    video.style.width = `${size.width}px`;
+    video.style.height = `${size.height}px`;
+  } else {
+    video.style.width = "";
+    video.style.height = "";
+  }
+}
+
+function applyFitMode(mode: FitMode) {
+  fitMode = normalizeFitMode(mode);
+  saveFitMode(localStorage, fitMode);
+  stage.dataset.fit = fitMode;
+  for (const button of fitButtons) {
+    const active = button.dataset.fit === fitMode;
+    button.setAttribute("aria-checked", String(active));
+  }
+  layoutVideoSize();
+}
+
+for (const button of fitButtons) {
+  button.addEventListener("click", () => applyFitMode(normalizeFitMode(button.dataset.fit)));
+}
+video.addEventListener("loadedmetadata", layoutVideoSize);
+video.addEventListener("resize", layoutVideoSize);
+applyFitMode(fitMode);
+
+function positionDisplayMenu() {
+  const anchor = displayMenuButton.getBoundingClientRect();
+  const gap = 8;
+  const width = displayMenu.offsetWidth || 272;
+  const height = displayMenu.offsetHeight || 320;
+  const left = Math.max(12, Math.min(anchor.right - width, window.innerWidth - width - 12));
+  const belowTop = anchor.bottom + gap;
+  const top = belowTop + height > window.innerHeight - 12
+    ? Math.max(12, anchor.top - height - gap)
+    : belowTop;
+  displayMenu.style.left = `${left}px`;
+  displayMenu.style.top = `${top}px`;
+}
+
+function setDisplayMenu(open: boolean) {
+  displayMenuOpen = open;
+  displayMenu.hidden = !open;
+  displayMenuButton.setAttribute("aria-expanded", String(open));
+  displayMenuButton.classList.toggle("is-active", open);
+  if (open) requestAnimationFrame(positionDisplayMenu);
+}
+
+displayMenuButton.addEventListener("click", (event) => {
+  event.stopPropagation();
+  setDisplayMenu(!displayMenuOpen);
+});
+displayMenu.addEventListener("click", (event) => event.stopPropagation());
+window.addEventListener("pointerdown", (event) => {
+  if (displayMenuOpen && !displayMenu.contains(event.target as Node)) setDisplayMenu(false);
+});
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && displayMenuOpen) setDisplayMenu(false);
+});
+window.addEventListener("resize", () => {
+  if (displayMenuOpen) positionDisplayMenu();
+});
+
+sessionResolution.addEventListener("change", () => {
+  const match = /^(\d+)x(\d+)$/.exec(sessionResolution.value);
+  if (!match || dc?.readyState !== "open" || resolutionPending) return;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  resolutionPending = true;
+  sessionResolution.disabled = true;
+  dc.send(JSON.stringify({ type: "set_display_mode", width, height }));
+  clearTimeout(resolutionTimer);
+  resolutionTimer = setTimeout(() => {
+    resolutionPending = false;
+    sessionResolution.disabled = false;
+    toast("切换分辨率超时：被控端可能不支持系统分辨率切换，或未允许远程屏幕设置。");
+  }, 8000);
+});
+
+// 上次实际渲染到分辨率下拉的内容签名；display_state 重发但模式集合不变时跳过重绘，
+// 避免重建 <option> 打断用户展开的下拉或丢失焦点。
+let lastResolutionRenderKey = "";
+
+function updateResolutionState(message: any) {
+  const displays: any[] = Array.isArray(message.displays) ? message.displays : [];
+  const selected = displays.find((d) => d?.key === message.selected) ?? displays[0];
+  const currentWidth = Number(selected?.width) || 0;
+  const currentHeight = Number(selected?.height) || 0;
+  const options = resolutionOptions(Array.isArray(message.modes) ? message.modes : []);
+  const currentValue = currentWidth ? `${currentWidth}x${currentHeight}` : "";
+  const currentInOptions = !!currentValue && options.some((o) => o.value === currentValue);
+  // 空列表时把当前尺寸纳入键（占位文案随尺寸变化）；非空时仅当「列表外的当前值」
+  // 变化（例如刚切到一个未上报的模式）才需要重建插入的临时选项。
+  const renderKey = options.length === 0
+    ? `empty:${currentValue}`
+    : `${options.map((o) => `${o.value}@${o.label}`).join("|")}#${currentInOptions ? "in" : currentValue}`;
+
+  if (renderKey !== lastResolutionRenderKey) {
+    lastResolutionRenderKey = renderKey;
+    sessionResolution.replaceChildren();
+    if (options.length === 0) {
+      sessionResolution.add(new Option(
+        currentWidth ? `当前 ${currentWidth}×${currentHeight}（列表不可用）` : "被控端未上报分辨率",
+        "",
+      ));
+    } else {
+      for (const option of options) sessionResolution.add(new Option(option.label, option.value));
+      if (currentValue && !currentInOptions) {
+        sessionResolution.add(new Option(`当前 ${currentWidth}×${currentHeight}`, currentValue), 0);
+      }
+    }
+  }
+
+  if (options.length === 0) {
+    sessionResolution.disabled = true;
+    resolutionHint.textContent = "需要被控端在「设置 → 安全与隐私」允许远程切换屏幕；Linux 需 xrandr（Wayland 暂不支持）。";
+  } else {
+    if (currentValue) sessionResolution.value = currentValue;
+    sessionResolution.disabled = resolutionPending;
+    resolutionHint.textContent = "切换会临时修改被控端屏幕分辨率（不写系统持久配置），随后画面与鼠标映射自动跟随。";
+  }
+
+  const error = typeof message.error === "string" ? message.error : "";
+  if (resolutionPending) {
+    resolutionPending = false;
+    clearTimeout(resolutionTimer);
+    if (error) toast(error);
+    else toast(`远程分辨率已切换为 ${currentWidth}×${currentHeight}`);
+  } else if (error) {
+    toast(error);
+  }
+}
+
+async function adaptWindowToVideo() {
+  if (!video.videoWidth || !video.videoHeight) {
+    toast("画面尚未到达，请稍候再试。");
+    return;
+  }
+  adaptSizeButton.disabled = true;
+  try {
+    await invoke("session_adjust_size", {
+      videoWidth: video.videoWidth,
+      videoHeight: video.videoHeight,
+    });
+    applyFitMode("contain");
+    toast("窗口已适配远程画面尺寸。");
+  } catch (error) {
+    toast(String(error));
+  } finally {
+    adaptSizeButton.disabled = false;
+  }
+}
+adaptSizeButton.addEventListener("click", () => {
+  setDisplayMenu(false);
+  adaptWindowToVideo();
+});
+
+function renderFullscreen() {
+  fullscreenButton.setAttribute("aria-pressed", String(isFullscreen));
+  fullscreenButton.title = isFullscreen ? "退出全屏" : "全屏";
+  fullscreenButton.setAttribute("aria-label", isFullscreen ? "退出全屏" : "全屏");
+  fullscreenIcon.setAttribute("href", isFullscreen ? "#i-compress" : "#i-expand");
+  fullscreenMenuIcon.setAttribute("href", isFullscreen ? "#i-compress" : "#i-expand");
+  fullscreenMenuLabel.textContent = isFullscreen ? "退出全屏" : "进入全屏";
+}
+
+async function toggleFullscreen() {
+  try {
+    isFullscreen = await invoke<boolean>("session_set_fullscreen", { fullscreen: !isFullscreen });
+  } catch (error) {
+    toast(String(error));
+  }
+  renderFullscreen();
+}
+fullscreenButton.addEventListener("click", toggleFullscreen);
+fullscreenMenuButton.addEventListener("click", () => {
+  setDisplayMenu(false);
+  void toggleFullscreen();
+});
+// macOS 绿灯按钮/Ctrl+Cmd+F 等原生全屏变化也同步按钮状态（rAF 合帧，避免动画期刷屏 IPC）。
+window.addEventListener("resize", () => {
+  if (fullscreenQueryQueued) return;
+  fullscreenQueryQueued = true;
+  requestAnimationFrame(() => {
+    fullscreenQueryQueued = false;
+    invoke<boolean>("session_set_fullscreen", { fullscreen: null })
+      .then((value) => { if (value !== isFullscreen) { isFullscreen = value; renderFullscreen(); } })
+      .catch(() => { /* 普通浏览器预览环境无 Tauri 窗口 */ });
+  });
+});
+renderFullscreen();
 
 /* ---------------- 剪贴板（会话内手动 + 自动同步） ---------------- */
 
@@ -243,6 +467,8 @@ function handleHostMessage(channel: RTCDataChannel, data: unknown) {
   if (!message || typeof message !== "object") return;
   if (message.type === "display_state" && Array.isArray(message.displays)
       && typeof message.selected === "string") {
+    displayStateReceived = true;
+    clearTimeout(displayStateWatchdog);
     clearTimeout(displayTimer);
     sessionDisplay.replaceChildren();
     for (const d of message.displays) {
@@ -251,8 +477,8 @@ function handleHostMessage(channel: RTCDataChannel, data: unknown) {
     }
     sessionDisplay.value = message.selected;
     sessionDisplay.disabled = false;
-    sessionDisplayLabel.hidden = sessionDisplay.options.length === 0;
-    if (typeof message.error === "string" && message.error) toast(message.error);
+    sessionDisplayRow.hidden = sessionDisplay.options.length === 0;
+    updateResolutionState(message);
   } else if (clipboardWrite && message.type === "clipboard_write_result" && message.request_id === clipboardWrite.id) {
     const text = clipboardWrite.text;
     clipboardWrite = null;
@@ -313,11 +539,38 @@ function sendMouseMove(move: { x: number; y: number }) {
   else if (dc?.readyState === "open") dc.send(payload);
 }
 
+// 视频元素矩形缓存：mousemove 可达数百 Hz，每次 getBoundingClientRect 都会强制
+// 刷新布局。元素尺寸只在窗口缩放/全屏/布局变化时改变，用 ResizeObserver 失效；
+// 页面本身固定不滚动，仍监听 capture 阶段 scroll 兜底。
+type Box = { left: number; top: number; width: number; height: number };
+let videoBoxCache: Box | null = null;
+function invalidateVideoBox() { videoBoxCache = null; }
+function getVideoBox(): Box {
+  if (!videoBoxCache) {
+    const r = video.getBoundingClientRect();
+    videoBoxCache = { left: r.left, top: r.top, width: r.width, height: r.height };
+  }
+  return videoBoxCache;
+}
+if (typeof ResizeObserver !== "undefined") {
+  new ResizeObserver(invalidateVideoBox).observe(video);
+}
+window.addEventListener("scroll", invalidateVideoBox, true);
+
 function flushMouseMove() {
   mouseMoveRaf = 0;
-  const move = pendingMouseMove;
+  const pending = pendingMouseMove;
   pendingMouseMove = null;
-  if (move && inputCaptured) sendMouseMove(move);
+  if (!pending || !inputCaptured) return;
+  // contain 模式下视频两侧可能有黑边：按实际内容矩形（而非整个元素框）归一化，
+  // 保证窗口宽高比与远程屏幕不一致时点击位置仍准确。纯计算，开销可忽略。
+  const content = videoContentRect(
+    getVideoBox(),
+    video.videoWidth,
+    video.videoHeight,
+    fitMode,
+  );
+  sendMouseMove(normalizePoint(pending.x, pending.y, content));
 }
 
 function releaseInput() {
@@ -333,9 +586,8 @@ function releaseInput() {
 
 video.addEventListener("mousemove", (e) => {
   if (!inputCaptured) return;
-  const r = video.getBoundingClientRect();
-  // 只暂存最新坐标，由 requestAnimationFrame 合并为每渲染帧最多一条 mouse_move。
-  pendingMouseMove = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+  // 只暂存最新的客户端坐标，归一化与发送由 requestAnimationFrame 合并为每帧至多一次。
+  pendingMouseMove = { x: e.clientX, y: e.clientY };
   if (!mouseMoveRaf) mouseMoveRaf = requestAnimationFrame(flushMouseMove);
 });
 video.addEventListener("mousedown", (e) => {
@@ -381,7 +633,7 @@ let toolbarHideTimer: ReturnType<typeof setTimeout> | undefined;
 function armToolbarHide(delay = 2600) {
   clearTimeout(toolbarHideTimer);
   toolbarHideTimer = setTimeout(() => {
-    if (!toolbarCollapsed && overlay.hidden
+    if (!toolbarCollapsed && overlay.hidden && !displayMenuOpen
         && !toolbar.matches(":hover") && !toolbar.matches(":focus-within")) {
       toolbar.classList.add("toolbar-hidden");
     }
@@ -389,16 +641,28 @@ function armToolbarHide(delay = 2600) {
 }
 
 // 远程操作时鼠标会在画面上频繁移动：仅在顶部工具栏感应区内唤起，避免工具栏常驻遮挡画面。
+// 感应区底边同样缓存（工具栏高度只在响应式断点/折叠态变化），ResizeObserver 失效。
+let toolbarZoneBottomCache = 0;
+function invalidateToolbarZone() { toolbarZoneBottomCache = 0; }
+function getToolbarZoneBottom() {
+  if (!toolbarZoneBottomCache) toolbarZoneBottomCache = toolbar.getBoundingClientRect().bottom + 24;
+  return toolbarZoneBottomCache;
+}
+if (typeof ResizeObserver !== "undefined") {
+  new ResizeObserver(invalidateToolbarZone).observe(toolbar);
+}
+window.addEventListener("resize", invalidateToolbarZone);
+
 function handleWindowMouseMove(event: MouseEvent) {
   if (toolbarCollapsed) return;
-  const zoneBottom = toolbar.getBoundingClientRect().bottom + 24;
-  if (event.clientY <= zoneBottom) toolbar.classList.remove("toolbar-hidden");
+  if (event.clientY <= getToolbarZoneBottom() || displayMenuOpen) toolbar.classList.remove("toolbar-hidden");
   armToolbarHide();
 }
 
 function collapseToolbar() {
   toolbarCollapsed = true;
   clearTimeout(toolbarHideTimer);
+  setDisplayMenu(false);
   toolbar.classList.remove("toolbar-hidden");
   toolbar.classList.add("is-collapsed");
   edgeTab.hidden = false;
@@ -471,7 +735,20 @@ async function startViewer(session: string) {
     finishRequest();
     inputCaptured = true;
     sendQuality();
+    // 新会话的被控端音频门控默认为有声：若观看端保留着静音状态，立即补同步。
+    if (audioMuted) dc?.send(JSON.stringify({ type: "audio_mute", muted: true }));
     showConnected();
+    // 被控端未开启「允许远程切换屏幕」时不会下发 display_state：超时后给出入口提示。
+    displayStateReceived = false;
+    clearTimeout(displayStateWatchdog);
+    displayStateWatchdog = setTimeout(() => {
+      if (displayStateReceived || dc?.readyState !== "open") return;
+      if (sessionResolution.options.length === 0 || sessionResolution.value === "") {
+        sessionResolution.replaceChildren(new Option("被控端未开放屏幕控制", ""));
+        sessionResolution.disabled = true;
+        resolutionHint.textContent = "请在被控端「设置 → 安全与隐私」开启「允许远程切换屏幕」后重新连接。";
+      }
+    }, 3500);
   };
   pc.ontrack = (e) => {
     if (e.track.kind === "video") {
@@ -483,6 +760,8 @@ async function startViewer(session: string) {
       remoteAudio.srcObject = e.streams[0] ?? new MediaStream([e.track]);
       remoteAudio.play().catch(() => {});
     }
+    // track 到达即应用最低延迟缓冲（接收端可能在 ontrack 后才完整就绪，故遍历所有 receiver）。
+    applyPlayoutTier();
   };
   pc.oniceconnectionstatechange = () => {
     if (pc?.iceConnectionState === "failed" || pc?.iceConnectionState === "disconnected") {
@@ -522,9 +801,18 @@ function teardown(endedMessage?: string) {
   stopClipboardSync();
   finishClipboardRequest();
   clearTimeout(displayTimer);
-  sessionDisplayLabel.hidden = true;
+  clearTimeout(resolutionTimer);
+  clearTimeout(displayStateWatchdog);
+  displayStateReceived = false;
+  resolutionPending = false;
+  setDisplayMenu(false);
+  sessionDisplayRow.hidden = true;
   sessionDisplay.disabled = false;
   sessionDisplay.replaceChildren();
+  sessionResolution.disabled = false;
+  sessionResolution.replaceChildren(new Option("等待画面…", ""));
+  lastResolutionRenderKey = "";
+  resolutionHint.textContent = "";
   fileManager.dispose();
   fileChannel = null;
   openFileManagerButton.disabled = true;
@@ -539,6 +827,7 @@ function teardown(endedMessage?: string) {
   if (remoteAudio) { remoteAudio.srcObject = null; remoteAudio = null; }
   currentSession = null;
   previousStats = null;
+  resetPlayoutBuffer();
   sessionStats.textContent = "";
   sessionStats.title = "";
   if (endedMessage) showOverlay("error", "会话已结束", endedMessage);
@@ -557,6 +846,59 @@ interface StatsBaseline {
 
 let previousStats: StatsBaseline | null = null;
 let statsBusy = false;
+
+/* ---------------- 低延迟播放：jitter buffer 分档自适应 ---------------- */
+
+// 以 0ms 最低延迟起步（远控桌面优先实时性）；持续丢包时升到 60/150ms 抗抖动，
+// 连续恢复后逐级降回。Chrome 用 jitterBufferTarget（毫秒），Safari/WKWebView 用
+// playoutDelayHint（秒）；两者都写，不支持的版本静默忽略。
+const JITTER_TIERS_MS = [0, 60, 150] as const;
+let jitterTier = 0;
+let jitterHealthyTicks = 0;
+
+type PlayoutReceiver = {
+  jitterBufferTarget?: number;
+  playoutDelayHint?: number;
+};
+
+function applyPlayoutTier() {
+  const targetMs = JITTER_TIERS_MS[jitterTier];
+  for (const receiver of pc?.getReceivers() ?? []) {
+    const r = receiver as unknown as PlayoutReceiver;
+    try {
+      if ("jitterBufferTarget" in r) r.jitterBufferTarget = targetMs;
+      if ("playoutDelayHint" in r) r.playoutDelayHint = targetMs / 1000;
+    } catch { /* 个别 WebView 版本该属性只读或受限，忽略即可 */ }
+  }
+  video.dataset.jitterBufferMs = String(targetMs);
+}
+
+function resetPlayoutBuffer() {
+  jitterTier = 0;
+  jitterHealthyTicks = 0;
+  delete video.dataset.jitterBufferMs;
+}
+
+// 复用每秒一次的 getStats 循环：丢包率 ≥8% 立即升档，<2% 连续 5 秒才降一档，
+// 避免阈值边缘反复横跳。
+function adaptPlayoutBuffer(lossPercentValue: number, hasDelta: boolean) {
+  if (!hasDelta) return;
+  if (lossPercentValue >= 8) {
+    jitterHealthyTicks = 0;
+    if (jitterTier < JITTER_TIERS_MS.length - 1) {
+      jitterTier += 1;
+      applyPlayoutTier();
+    }
+  } else if (lossPercentValue < 2) {
+    jitterHealthyTicks += 1;
+    if (jitterHealthyTicks >= 5 && jitterTier > 0) {
+      jitterTier -= 1;
+      jitterHealthyTicks = 0;
+      applyPlayoutTier();
+    }
+  }
+}
+
 setInterval(async () => {
   const connection = pc;
   if (!connection || statsBusy) { if (!connection) previousStats = null; return; }
@@ -589,6 +931,7 @@ setInterval(async () => {
     const receivedDelta = previousStats ? Math.max(0, now.received - previousStats.received) : 0;
     const dropFps = elapsed > 0 ? droppedDelta / elapsed : 0;
     const loss = lossPercent(lostDelta, receivedDelta);
+    adaptPlayoutBuffer(loss, previousStats !== null && elapsed > 0);
     const jitter = formatJitter(inbound.jitter);
     const pli = Number(inbound.pliCount) || 0;
     const nack = Number(inbound.nackCount) || 0;
@@ -628,7 +971,7 @@ setInterval(async () => {
 
     const sub = document.createElement("span");
     sub.className = "session-hud-sub";
-    sub.textContent = `丢帧 ${dropFps.toFixed(1)}/s（累计 ${now.dropped}） · 丢包 ${loss.toFixed(1)}% · jitter ${jitter} · PLI ${pli} · NACK ${nack}`;
+    sub.textContent = `丢帧 ${dropFps.toFixed(1)}/s（累计 ${now.dropped}） · 丢包 ${loss.toFixed(1)}% · jitter ${jitter} · 缓冲 ${JITTER_TIERS_MS[jitterTier]}ms · PLI ${pli} · NACK ${nack}`;
     sessionStats.append(main, sub);
 
     previousStats = now;
@@ -671,6 +1014,10 @@ muteButton.addEventListener("click", () => {
   muteIcon.setAttribute("href", audioMuted ? "#i-volume-off" : "#i-volume");
   muteButton.setAttribute("aria-pressed", String(audioMuted));
   muteButton.title = audioMuted ? "取消静音" : "静音远程声音";
+  // 通知被控端停止 Opus 编码/发送（可靠通道，状态不允许丢失）；未连接时 onopen 会补同步。
+  if (dc?.readyState === "open") {
+    dc.send(JSON.stringify({ type: "audio_mute", muted: audioMuted }));
+  }
 });
 
 listen<{ state: string }>("sig://state", (e) => {

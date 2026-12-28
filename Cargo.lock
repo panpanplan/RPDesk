@@ -4284,6 +4284,7 @@ dependencies = [
  "apple-cf",
  "arboard",
  "audiopus",
+ "core-graphics",
  "cpal",
  "enigo",
  "fast_image_resize",

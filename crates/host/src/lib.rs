@@ -1,5 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -180,6 +180,8 @@ pub struct HostSession {
     clipboard_receive: bool,
     clipboard_share: bool,
     displays: Option<Arc<rd_core::capture::DisplaySelection>>,
+    /// 远程声音是否启用（观看端静音时置 false，音频线程跳过编码）。
+    audio_enabled: Option<Arc<AtomicBool>>,
     file_directory: Option<std::path::PathBuf>,
 }
 
@@ -270,7 +272,7 @@ impl HostSession {
         let offer = SdpOffer::from_sdp_string(offer_sdp)?;
         let answer = rtc.sdp_api().accept_offer(offer)?;
 
-        let mut session = Self { rtc, transport, video_mid: None, audio_mid: None, clipboard_receive: false, clipboard_share: false, displays: None, file_directory: None };
+        let mut session = Self { rtc, transport, video_mid: None, audio_mid: None, clipboard_receive: false, clipboard_share: false, displays: None, audio_enabled: None, file_directory: None };
         let (_timeout, events) = session.drain().await?;
         for ev in events {
             if let Event::MediaAdded(m) = ev {
@@ -294,6 +296,10 @@ impl HostSession {
 
     pub fn set_display_selection(&mut self, displays: Option<Arc<rd_core::capture::DisplaySelection>>) {
         self.displays = displays;
+    }
+
+    pub fn set_audio_gate(&mut self, audio_enabled: Arc<AtomicBool>) {
+        self.audio_enabled = Some(audio_enabled);
     }
 
     pub fn set_file_directory(&mut self, directory: Option<std::path::PathBuf>) {
@@ -344,9 +350,10 @@ impl HostSession {
         bitrate: Arc<AtomicU32>,
         keyframe: Arc<AtomicBool>,
         quality: Arc<AtomicU32>,
+        resolution: Arc<AtomicU64>,
         bitrate_range: (u32, u32),
         mut candidate_rx: mpsc::UnboundedReceiver<String>,
-        mut audio_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        mut audio_rx: mpsc::Receiver<Vec<u8>>,
         mut video_rx: mpsc::Receiver<Vec<u8>>,
     ) -> Result<(), HostError> {
         // 输入注入移出媒体 run loop：OS 注入阻塞不再卡住 str0m 收发包循环。
@@ -470,12 +477,64 @@ impl HostSession {
                             };
                             quality.store(value, Ordering::Relaxed);
                             keyframe.store(true, Ordering::Relaxed);
+                        } else if let Ok(MediaCommand::AudioMute { muted }) = serde_json::from_slice(&d.data) {
+                            if let Some(gate) = &self.audio_enabled {
+                                gate.store(!muted, Ordering::Relaxed);
+                            }
                         } else if d.data.len() <= 64 * 1024 {
                             if d.data.len() <= 4096 {
-                                if let (Some(displays), Ok(rd_protocol::DisplayMessage::SelectDisplay { key })) =
-                                    (&self.displays, serde_json::from_slice(&d.data))
+                                if let Ok(rd_protocol::DisplayMessage::SelectDisplay { key }) =
+                                    serde_json::from_slice(&d.data)
                                 {
-                                    displays.request(&key);
+                                    if let Some(displays) = &self.displays {
+                                        displays.request(&key);
+                                        // 切屏后异步枚举新显示器支持的分辨率模式。
+                                        let displays = displays.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            match rd_core::displayctl::list_modes(&key) {
+                                                Ok(modes) => displays.set_modes(modes),
+                                                Err(error) => eprintln!("display modes enumerate failed: {error}"),
+                                            }
+                                        });
+                                    }
+                                    continue;
+                                }
+                                if let Ok(rd_protocol::DisplayMessage::SetDisplayMode { width, height }) =
+                                    serde_json::from_slice(&d.data)
+                                {
+                                    if let Some(displays) = &self.displays {
+                                        let displays = displays.clone();
+                                        let resolution = resolution.clone();
+                                        let keyframe = keyframe.clone();
+                                        // OS 显示切换可能耗时近 1 秒并阻塞在系统调用上，
+                                        // 必须移出 str0m 事件循环；结果经 DisplaySelection
+                                        // 的 revision/error 由 display_state 回送观看端。
+                                        tokio::task::spawn_blocking(move || {
+                                            let key = displays.active().key;
+                                            match rd_core::displayctl::set_mode(&key, width, height) {
+                                                Ok(()) => {
+                                                    // 刷新失败时保留旧模式列表；尺寸覆盖仍要提交，
+                                                    // 保证采集与鼠标映射跟随新分辨率。
+                                                    let modes = match rd_core::displayctl::list_modes(&key) {
+                                                        Ok(modes) => modes,
+                                                        Err(error) => {
+                                                            eprintln!("display modes refresh failed: {error}");
+                                                            displays.modes()
+                                                        }
+                                                    };
+                                                    // 尺寸 + 模式单次原子提交，只推进一次 revision。
+                                                    displays.commit_display_mode(width, height, modes);
+                                                    resolution.store(
+                                                        ((width as u64) << 32) | height as u64,
+                                                        Ordering::Relaxed,
+                                                    );
+                                                    // 分辨率变化后强制 IDR，避免解码器残留旧尺寸参考帧。
+                                                    keyframe.store(true, Ordering::Relaxed);
+                                                }
+                                                Err(error) => displays.set_mode_error(error.to_string()),
+                                            }
+                                        });
+                                    }
                                     continue;
                                 }
                             }
@@ -529,6 +588,7 @@ impl HostSession {
                         displays: choices.into_iter().map(|d| rd_protocol::DisplayChoice {
                             key: d.key, name: d.name, width: d.width, height: d.height, primary: d.primary,
                         }).collect(), selected, error,
+                        modes: displays.modes(),
                     };
                     if let Some(mut channel) = self.rtc.channel(id) {
                         if channel.write(false, &serde_json::to_vec(&message).unwrap_or_default()).is_ok() {

@@ -24,10 +24,46 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .icon-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
 .icon { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
-/* ---------- 视频舞台 ---------- */
+/* ---------- 视频舞台 ----------
+   contain/fill 下 #screen 必须绝对定位填满 .video-wrap，不能作为 grid/flex 子项
+   参与内容尺寸计算：<video> 自带远程分辨率的固有尺寸（如 1920x1080），在 WKWebKit
+   上会把元素盒撑到固有尺寸并按居中规则错误下移，产生顶部黑边、底部画面被裁，
+   还会让鼠标坐标映射使用错误的元素矩形。 */
 .session-stage { position: fixed; inset: 0; background: #0b111d; }
-.video-wrap { position: absolute; inset: 0; display: grid; place-items: center; }
-#screen { width: 100%; height: 100%; object-fit: contain; display: block; cursor: crosshair; background: #0b111d; }
+.video-wrap { position: absolute; inset: 0; overflow: hidden; background: #0b111d; }
+#screen {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  cursor: crosshair;
+  background: #0b111d;
+}
+
+/* 缩放模式：拉伸填满忽略远程屏幕宽高比 */
+.session-stage[data-fit="fill"] #screen { object-fit: fill; }
+/* 原始尺寸：video 按远程像素/DPR 由内联 width/height 显式定尺寸，容器双向滚动。
+   safe center：画面小于容器时居中；大于容器时回退到起始边，保证顶部/左侧可滚动到达，
+   避免 auto margin 居中溢出时起始区域被裁且无法滚到。 */
+.session-stage[data-fit="actual"] .video-wrap {
+  display: flex;
+  justify-content: safe center;
+  align-items: safe center;
+  overflow: auto;
+}
+.session-stage[data-fit="actual"] #screen {
+  position: static;
+  inset: auto;
+  width: auto;
+  height: auto;
+  flex: none;
+  margin: 0;
+  max-width: none;
+  max-height: none;
+  object-fit: fill;
+}
 
 /* ---------- RustDesk 式悬浮工具栏 ---------- */
 .floating-toolbar {
@@ -48,9 +84,14 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
   backdrop-filter: blur(18px);
   z-index: 10;
   transition: opacity .22s ease, transform .22s ease;
-  flex-wrap: wrap;
-  justify-content: center;
+  /* RustDesk 式单行工具栏：窗口不够宽时横向滚动，避免折成多行遮挡画面 */
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
 }
+.floating-toolbar::-webkit-scrollbar { display: none; }
+.floating-toolbar .tb-cluster { flex: none; }
 .floating-toolbar.toolbar-hidden {
   opacity: 0;
   transform: translateX(-50%) translateY(-10px);
@@ -111,7 +152,11 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .tb-state-dot { width: 8px; height: 8px; border-radius: 50%; background: #f0b429; flex: none; box-shadow: 0 0 0 3px rgba(240, 180, 41, .18); }
 .tb-state-dot.is-connected { background: #2fd27e; box-shadow: 0 0 0 3px rgba(47, 210, 126, .18); }
 .tb-state-dot.is-error { background: var(--danger); box-shadow: 0 0 0 3px rgba(255, 107, 96, .18); }
-.tb-icon { width: 16px; height: 16px; flex: none; }
+.tb-icon {
+  width: 16px; height: 16px; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 1.8;
+  stroke-linecap: round; stroke-linejoin: round;
+}
 .tb-button {
   display: inline-flex; align-items: center; gap: 6px;
   border: 1px solid transparent; background: transparent; color: #d4def5;
@@ -119,7 +164,73 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
   transition: background .15s, color .15s;
 }
 .tb-button:hover { background: rgba(110, 160, 255, .16); color: #fff; }
-.tb-button[aria-pressed="true"] { background: rgba(74, 134, 255, .28); color: #cfe0ff; }
+.tb-button.is-active, .tb-button[aria-pressed="true"] { background: rgba(74, 134, 255, .28); color: #cfe0ff; }
+.tb-caret {
+  width: 12px; height: 12px; opacity: .7; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+
+/* ---------- 显示设置弹层（缩放/分辨率/窗口/全屏） ---------- */
+.display-menu {
+  position: fixed;
+  z-index: 20;
+  width: 292px;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 14px;
+  background: rgba(19, 29, 51, .97);
+  border: 1px solid var(--toolbar-border);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, .52);
+  color: #d4def5;
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  animation: dm-in .14s ease-out;
+}
+.display-menu[hidden] { display: none; }
+@keyframes dm-in {
+  from { opacity: 0; transform: translateY(-4px) scale(.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.dm-section { padding: 3px; }
+.dm-section + .dm-section { border-top: 1px solid rgba(148, 178, 255, .14); }
+.dm-title {
+  padding: 7px 9px 4px;
+  font-size: 11px; font-weight: 700; letter-spacing: .08em;
+  text-transform: uppercase; color: #8fa4cc;
+}
+.dm-item {
+  width: 100%;
+  display: flex; align-items: center; gap: 9px;
+  border: 0; background: transparent; color: #d4def5;
+  font-size: 12.5px; font-weight: 600; text-align: left;
+  padding: 8px 9px; border-radius: 9px; cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.dm-item:hover { background: rgba(110, 160, 255, .16); color: #fff; }
+.dm-item .tb-icon { width: 16px; height: 16px; }
+.dm-check {
+  width: 15px; height: 15px; margin-left: auto; color: #7db0ff; visibility: hidden; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 2.2;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+.dm-item[aria-checked="true"] { color: #cfe0ff; }
+.dm-item[aria-checked="true"] .dm-check { visibility: visible; }
+.dm-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 6px 9px; font-size: 12.5px; font-weight: 600; color: #d4def5;
+}
+.dm-row > span { flex: none; }
+.dm-row select {
+  flex: 1; min-width: 0; max-width: 184px; min-height: 32px;
+  padding: 4px 8px; font-size: 12.5px; color: #e8eefc;
+  background: rgba(255, 255, 255, .08);
+  border: 1px solid rgba(148, 178, 255, .22); border-radius: 8px;
+}
+.dm-row select:disabled { opacity: .55; cursor: not-allowed; }
+.dm-row select option { color: #18263e; background: #fff; }
+.dm-hint { margin: 2px 9px 7px; font-size: 11.5px; line-height: 1.5; color: #8fa4cc; }
 .tb-button.tb-danger { color: #ffb4ad; }
 .tb-button.tb-danger:hover { background: rgba(255, 107, 96, .2); color: #fff; }
 .tb-button.tb-warn { color: #ffd479; }
@@ -245,6 +356,11 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 }
 .toast.visible { opacity: 1; transform: translateX(-50%) translateY(0); }
 
+/* 中宽窗口：先收起次要按钮文字（保留图标与 tooltip），保证工具栏单行不溢出 */
+@media (max-width: 1200px) {
+  .tb-button .tb-optional, .tb-check .tb-optional { display: none; }
+  .tb-button { padding: 7px 8px; }
+}
 @media (max-width: 860px) {
   .floating-toolbar { gap: 4px; padding: 6px; border-radius: 12px; }
   .tb-cluster + .tb-cluster { padding-left: 4px; }

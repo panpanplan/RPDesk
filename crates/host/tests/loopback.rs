@@ -110,15 +110,15 @@ async fn loopback_media_and_input() {
     let injector = Arc::new(Mutex::new(RecordingInjector::default()));
     let inj2 = injector.clone();
     let (_cand_tx, cand_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (_audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_audio_tx, audio_rx) = tokio::sync::mpsc::channel(8);
     let (video_tx, video_rx) = tokio::sync::mpsc::channel(4); // bounded：满则丢帧保实时
     let bitrate = Arc::new(std::sync::atomic::AtomicU32::new(1_000_000));
     let keyframe = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let bit2 = bitrate.clone(); let key2 = keyframe.clone(); let stop3 = stop.clone();
     std::thread::spawn(move || {
         let encoder = OpenH264Encoder::new(1_000_000, 30).unwrap();
-        rd_core::video::run_video_loop(
-            MockCapture { n: 0 },
+        rd_core::video::run_video_loop_pipelined(
+            || Ok(MockCapture { n: 0 }),
             encoder,
             stop3,
             30,
@@ -127,10 +127,11 @@ async fn loopback_media_and_input() {
             video_tx,
             Arc::new(std::sync::atomic::AtomicU32::new(30)),
             Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            None,
         );
     });
     let host_task = tokio::spawn(async move {
-        host.run(inj2, stop2, bitrate, keyframe, Arc::new(std::sync::atomic::AtomicU32::new(1)), (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await
+        host.run(inj2, stop2, bitrate, keyframe, Arc::new(std::sync::atomic::AtomicU32::new(1)), Arc::new(std::sync::atomic::AtomicU64::new(0)), (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await
     });
 
     // 4. 主控端阻塞驱动循环（std socket）放 spawn_blocking
@@ -210,12 +211,13 @@ async fn setup_file_loopback() -> (
     let stop = Arc::new(AtomicBool::new(false));
     let host_stop = stop.clone();
     let (_cand_tx, cand_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (_audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_audio_tx, audio_rx) = tokio::sync::mpsc::channel(8);
     let (_video_tx, video_rx) = tokio::sync::mpsc::channel(1);
     let host_task = tokio::spawn(async move {
         host.run(Arc::new(Mutex::new(RecordingInjector::default())), host_stop,
             Arc::new(std::sync::atomic::AtomicU32::new(1_000_000)),
             Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
             (500_000, 4_000_000), cand_rx, audio_rx, video_rx)
             .await
             .map_err(|error| error.to_string())
@@ -367,12 +369,13 @@ async fn loopback_display_selection_rejects_unknown_display() {
     let stop = Arc::new(AtomicBool::new(false));
     let host_stop = stop.clone();
     let (_cand_tx, cand_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (_audio_tx, audio_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_audio_tx, audio_rx) = tokio::sync::mpsc::channel(8);
     let (_video_tx, video_rx) = tokio::sync::mpsc::channel(1);
     let host_task = tokio::spawn(async move {
         host.run(Arc::new(Mutex::new(RecordingInjector::default())), host_stop,
             Arc::new(std::sync::atomic::AtomicU32::new(1_000_000)),
             Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
             (500_000, 4_000_000), cand_rx, audio_rx, video_rx).await
     });
     let completed = tokio::task::spawn_blocking(move || {

@@ -1,4 +1,5 @@
 pub mod capture;
+pub mod displayctl;
 pub mod encode;
 pub mod input;
 pub mod keymap;

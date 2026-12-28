@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::capture::Capture;
 use crate::encode::VideoEncoder;
+use image::RgbaImage;
 
 /// 周期兜底关键帧间隔：关键帧主要由接收端 PLI/FIR（str0m KeyframeRequest）、
 /// 切屏和分辨率/编码器重建触发。定时 IDR 只作为关键帧请求丢失时的恢复安全网；
@@ -285,6 +286,9 @@ pub struct VideoStats {
     capture_us: u128,
     processed: u64,
     process_us: u128,
+    /// 采集线程生产了新帧但编码线程尚未取走，最新帧槽中的旧帧被覆盖的次数。
+    skips: u64,
+    timings: Option<Arc<crate::capture::CaptureTimings>>,
 }
 
 impl VideoStats {
@@ -302,7 +306,14 @@ impl VideoStats {
             capture_us: 0,
             processed: 0,
             process_us: 0,
+            skips: 0,
+            timings: None,
         }
+    }
+
+    /// 接入采集分项计时器后，报告行用 grab/resize 替代合并的 cap。
+    pub fn attach_timings(&mut self, timings: Arc<crate::capture::CaptureTimings>) {
+        self.timings = Some(timings);
     }
 
     pub fn add_capture(&mut self, elapsed: Duration) {
@@ -323,6 +334,11 @@ impl VideoStats {
 
     pub fn add_drop(&mut self) {
         self.drops += 1;
+    }
+
+    /// 采集/编码流水线深度 1 槽中旧帧被新帧覆盖（编码跟不上采集）。
+    pub fn add_skip(&mut self, count: u64) {
+        self.skips += count;
     }
 
     pub fn add_idr_request(&mut self) {
@@ -346,18 +362,45 @@ impl VideoStats {
         } else {
             0.0
         };
-        eprintln!(
-            "[video] {} {}x{} out {:.1} fps | cap {:.2} ms | enc {:.2} ms | {:.0} kbps | idr_req={} dropped={}",
-            self.label,
-            size.0,
-            size.1,
-            self.frames as f64 / secs,
-            capture_ms,
-            process_ms,
-            self.bytes as f64 * 8.0 / secs / 1000.0,
-            self.idr_requests,
-            self.drops,
-        );
+        // 注入分项计时时输出 grab（xcap/DXGI 抓屏）与 resize（缩放/尺寸转换）；
+        // 未注入（如回环测试）则把整段 capture 耗时作为 cap 输出。
+        let (grab_ms, resize_ms, split) = match &self.timings {
+            Some(timings) => {
+                let (grab, resize) = timings.take_avg_ms();
+                (grab, resize, true)
+            }
+            None => (capture_ms, 0.0, false),
+        };
+        if split {
+            eprintln!(
+                "[video] {} {}x{} out {:.1} fps | grab {:.2} ms | resize {:.2} ms | enc {:.2} ms | {:.0} kbps | idr_req={} skip={} dropped={}",
+                self.label,
+                size.0,
+                size.1,
+                self.frames as f64 / secs,
+                grab_ms,
+                resize_ms,
+                process_ms,
+                self.bytes as f64 * 8.0 / secs / 1000.0,
+                self.idr_requests,
+                self.skips,
+                self.drops,
+            );
+        } else {
+            eprintln!(
+                "[video] {} {}x{} out {:.1} fps | cap {:.2} ms | enc {:.2} ms | {:.0} kbps | idr_req={} skip={} dropped={}",
+                self.label,
+                size.0,
+                size.1,
+                self.frames as f64 / secs,
+                capture_ms,
+                process_ms,
+                self.bytes as f64 * 8.0 / secs / 1000.0,
+                self.idr_requests,
+                self.skips,
+                self.drops,
+            );
+        }
         self.last_report = Instant::now();
         self.frames = 0;
         self.bytes = 0;
@@ -367,15 +410,110 @@ impl VideoStats {
         self.capture_us = 0;
         self.processed = 0;
         self.process_us = 0;
+        self.skips = 0;
     }
 }
 
-/// 软编 fps 拉接口视频线程：按 fps 捕获→编码→送 video_tx。
-/// bitrate/keyframe 由 run loop 经共享原子写入（BWE/关键帧请求）。
-/// video_tx 为 bounded 通道：pacer 停滞时满则丢帧保实时，不积压陈旧帧。
+/// 编码+发送一级的共享状态：串行循环与采集/编码流水线共用完全相同的
+/// 码率闸门、关键帧、统计与 bounded 丢帧语义，避免两份逻辑漂移。
+struct EncodeStage<E> {
+    encoder: E,
+    stats: VideoStats,
+    bitrate_gate: BitrateGate,
+    last_key: Instant,
+    bitrate: Arc<AtomicU32>,
+    keyframe: Arc<AtomicBool>,
+    video_tx: mpsc::Sender<Vec<u8>>,
+    dropped_total: Arc<AtomicU64>,
+}
+
+impl<E: VideoEncoder> EncodeStage<E> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        encoder: E,
+        bitrate: Arc<AtomicU32>,
+        keyframe: Arc<AtomicBool>,
+        video_tx: mpsc::Sender<Vec<u8>>,
+        dropped_total: Arc<AtomicU64>,
+        timings: Option<Arc<crate::capture::CaptureTimings>>,
+    ) -> Self {
+        let mut stats = VideoStats::new(encoder.backend_label());
+        if let Some(timings) = timings {
+            stats.attach_timings(timings);
+        }
+        Self {
+            encoder,
+            stats,
+            bitrate_gate: BitrateGate::new(bitrate.load(Ordering::Relaxed)),
+            last_key: Instant::now(),
+            bitrate,
+            keyframe,
+            video_tx,
+            dropped_total,
+        }
+    }
+
+    /// 编码并发送一帧。`capture_elapsed` 为采集线程内抓屏耗时；`skips` 为流水线
+    /// 最新帧槽被覆盖的累计跳帧数（串行路径传 0）。
+    /// 返回 false 表示 video_tx 已关闭，调用方应退出。
+    fn process(&mut self, img: &Arc<RgbaImage>, capture_elapsed: Duration, skips: u64) -> bool {
+        self.stats.add_capture(capture_elapsed);
+        let dims = (img.width(), img.height());
+
+        let target = self.bitrate.load(Ordering::Relaxed);
+        if let Some(applied) = self.bitrate_gate.consider(target, Instant::now()) {
+            self.encoder.set_bitrate(applied);
+        }
+        if self.keyframe.swap(false, Ordering::Relaxed)
+            || self.last_key.elapsed() > FALLBACK_KEYFRAME_INTERVAL
+        {
+            self.encoder.force_keyframe();
+            self.stats.add_idr_request();
+            self.last_key = Instant::now();
+        }
+
+        let encode_start = Instant::now();
+        let alive = match self.encoder.encode(img) {
+            Ok(data) if !data.is_empty() => {
+                self.stats.add_process(encode_start.elapsed());
+                let len = data.len();
+                match self.video_tx.try_send(data) {
+                    Ok(()) => {
+                        self.stats.add_output(len);
+                        true
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        // 发送侧积压：丢帧保实时；累计计数供自适应控制器检测拥塞。
+                        self.stats.add_drop();
+                        self.dropped_total.fetch_add(1, Ordering::Relaxed);
+                        true
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => false,
+                }
+            }
+            Ok(_) => {
+                self.stats.add_process(encode_start.elapsed());
+                true
+            }
+            Err(_) => {
+                self.stats.add_process(encode_start.elapsed());
+                true
+            }
+        };
+        self.stats.add_skip(skips);
+        self.stats.maybe_report(dims);
+        alive
+    }
+}
+
+/// 串行视频循环（采集→编码同线程）。
+///
+/// 保留给 Windows MediaFoundation 硬编循环致命错误后的 OpenH264 回退路径：
+/// 该路径的采集器已在当前线程创建（平台句柄 `!Send`），无法再移入流水线采集线程。
+/// macOS VT 与常规软编路径使用 [`run_video_loop_pipelined`]。
 pub fn run_video_loop<C: Capture, E: VideoEncoder>(
     mut capture: C,
-    mut encoder: E,
+    encoder: E,
     stop: Arc<AtomicBool>,
     fps: u32,
     bitrate: Arc<AtomicU32>,
@@ -383,12 +521,11 @@ pub fn run_video_loop<C: Capture, E: VideoEncoder>(
     video_tx: mpsc::Sender<Vec<u8>>,
     fps_cap: Arc<AtomicU32>,
     dropped_total: Arc<AtomicU64>,
+    timings: Option<Arc<crate::capture::CaptureTimings>>,
 ) {
     let max_fps = fps.max(1);
     let mut last = Instant::now() - Duration::from_millis(1000 / max_fps as u64);
-    let mut last_key = Instant::now();
-    let mut bitrate_gate = BitrateGate::new(bitrate.load(Ordering::Relaxed));
-    let mut stats = VideoStats::new(encoder.backend_label());
+    let mut stage = EncodeStage::new(encoder, bitrate, keyframe, video_tx, dropped_total, timings);
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         // 自适应线程（或调用方）经 fps_cap 动态降帧；上限不超过创建时的 fps。
@@ -399,46 +536,140 @@ pub fn run_video_loop<C: Capture, E: VideoEncoder>(
             continue;
         }
         last = now;
-        let target = bitrate.load(Ordering::Relaxed);
-        if let Some(applied) = bitrate_gate.consider(target, Instant::now()) {
-            encoder.set_bitrate(applied);
-        }
-        if keyframe.swap(false, Ordering::Relaxed)
-            || last_key.elapsed() > FALLBACK_KEYFRAME_INTERVAL
-        {
-            encoder.force_keyframe();
-            stats.add_idr_request();
-            last_key = Instant::now();
-        }
         let capture_start = Instant::now();
         let img = match capture.capture() {
-            Ok(i) => {
-                stats.add_capture(capture_start.elapsed());
-                i
-            }
+            Ok(i) => i,
             Err(_) => continue,
         };
-        let dims = (img.width(), img.height());
-        let encode_start = Instant::now();
-        match encoder.encode(&img) {
-            Ok(data) if !data.is_empty() => {
-                stats.add_process(encode_start.elapsed());
-                let len = data.len();
-                match video_tx.try_send(data) {
-                    Ok(()) => stats.add_output(len),
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        // 丢帧保实时；累计计数供自适应控制器检测发送侧拥塞
-                        stats.add_drop();
-                        dropped_total.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => break,
-                }
-            }
-            Ok(_) => stats.add_process(encode_start.elapsed()),
-            Err(_) => stats.add_process(encode_start.elapsed()),
+        if !stage.process(&img, capture_start.elapsed(), 0) {
+            break;
         }
-        stats.maybe_report(dims);
     }
+}
+
+/// 流水线深度 1 的最新帧槽载体。
+struct CapturedFrame {
+    img: Arc<RgbaImage>,
+    /// 采集线程内 capture() 耗时（不含节拍睡眠），供统计行的 cap 字段。
+    capture_elapsed: Duration,
+}
+
+/// 采集/编码流水线视频循环：独立采集线程按 fps 节拍抓屏，编码在调用线程并行进行。
+///
+/// 采集器（xcap/DXGI 含平台句柄）是 `!Send`，因此通过 `capture_factory` 在**采集线程
+/// 内部创建**，`C` 本身无需 `Send`；只有工厂闭包需要 `Send`（捕获的均为共享原子/Arc）。
+///
+/// 采集与编码在同一线程串行时单帧周期 = grab + enc，高负载下两者叠加跌破帧率上限；
+/// 拆成两级后吞吐取决于较慢的一级（通常是 grab）。两级之间是**深度 1 的最新帧槽**
+/// （Mutex+Condvar）：编码来不及取走时新帧直接覆盖旧帧并累计 skip，绝不排队——
+/// 深队列只会增加端到端延迟，远控场景宁可跳帧。
+#[allow(clippy::too_many_arguments)]
+pub fn run_video_loop_pipelined<C, E, F>(
+    capture_factory: F,
+    encoder: E,
+    stop: Arc<AtomicBool>,
+    fps: u32,
+    bitrate: Arc<AtomicU32>,
+    keyframe: Arc<AtomicBool>,
+    video_tx: mpsc::Sender<Vec<u8>>,
+    fps_cap: Arc<AtomicU32>,
+    dropped_total: Arc<AtomicU64>,
+    timings: Option<Arc<crate::capture::CaptureTimings>>,
+) where
+    C: Capture,
+    E: VideoEncoder,
+    F: FnOnce() -> Result<C, crate::capture::CaptureError> + Send + 'static,
+{
+    let max_fps = fps.max(1);
+    // 最新帧槽：(待编码帧, 唤醒条件)。
+    let slot: Arc<(Mutex<Option<CapturedFrame>>, Condvar)> =
+        Arc::new((Mutex::new(None), Condvar::new()));
+    // 采集线程覆盖旧帧的次数，编码线程每帧取走汇入 VideoStats。
+    let skip_total = Arc::new(AtomicU64::new(0));
+    // 编码循环退出（video_tx 关闭等）时通知采集线程结束，即使外部 stop 尚未置位。
+    let capture_done = Arc::new(AtomicBool::new(false));
+    // 采集器在线程内初始化失败时唤醒编码线程并退出，避免其在空槽上永久等待。
+    let init_failed = Arc::new(AtomicBool::new(false));
+
+    let slot_cap = slot.clone();
+    let skip_cap = skip_total.clone();
+    let done_cap = capture_done.clone();
+    let failed_cap = init_failed.clone();
+    let stop_cap = stop.clone();
+    let capture_handle = std::thread::Builder::new()
+        .name("rd-video-capture".to_string())
+        .spawn(move || {
+            let mut capture = match capture_factory() {
+                Ok(c) => c,
+                Err(error) => {
+                    eprintln!("capture initialization failed: {error}");
+                    failed_cap.store(true, Ordering::Relaxed);
+                    let (lock, cvar) = &*slot_cap;
+                    let _guard = lock.lock().unwrap();
+                    cvar.notify_all();
+                    return;
+                }
+            };
+            let mut last = Instant::now() - Duration::from_millis(1000 / max_fps as u64);
+            while !stop_cap.load(Ordering::Relaxed) && !done_cap.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                // 自适应线程（或调用方）经 fps_cap 动态降帧；上限不超过创建时的 fps。
+                let current_fps = fps_cap.load(Ordering::Relaxed).clamp(1, max_fps);
+                let interval = Duration::from_millis(1000 / current_fps as u64);
+                if now.duration_since(last) < interval {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                last = now;
+                let capture_start = Instant::now();
+                let img = match capture.capture() {
+                    Ok(i) => i,
+                    Err(_) => continue,
+                };
+                let frame = CapturedFrame { img, capture_elapsed: capture_start.elapsed() };
+                let (lock, cvar) = &*slot_cap;
+                let mut pending = lock.lock().unwrap();
+                if pending.is_some() {
+                    // 编码仍在处理上一帧：丢弃槽内陈旧帧，保持最新画面与低延迟。
+                    skip_cap.fetch_add(1, Ordering::Relaxed);
+                }
+                *pending = Some(frame);
+                cvar.notify_one();
+            }
+        })
+        .expect("spawn rd-video-capture thread");
+
+    let mut stage = EncodeStage::new(encoder, bitrate, keyframe, video_tx, dropped_total, timings);
+
+    while !stop.load(Ordering::Relaxed) {
+        // 等待采集线程交付一帧；100ms 超时轮询 stop/初始化失败，保证退出及时。
+        let frame = {
+            let (lock, cvar) = &*slot;
+            let mut guard = lock.lock().unwrap();
+            loop {
+                if let Some(frame) = guard.take() {
+                    break Some(frame);
+                }
+                if stop.load(Ordering::Relaxed) || init_failed.load(Ordering::Relaxed) {
+                    break None;
+                }
+                let (next, _) = cvar
+                    .wait_timeout(guard, Duration::from_millis(100))
+                    .unwrap();
+                guard = next;
+            }
+        };
+        let Some(frame) = frame else { break };
+
+        let skips = skip_total.swap(0, Ordering::Relaxed);
+        if !stage.process(&frame.img, frame.capture_elapsed, skips) {
+            break;
+        }
+    }
+
+    // 通知采集线程退出并回收（其循环睡眠粒度 1ms，会很快结束）。
+    capture_done.store(true, Ordering::Relaxed);
+    let _ = capture_handle.join();
 }
 
 /// MF 硬编事件循环（自适应画质/显示器尺寸）。
@@ -460,6 +691,7 @@ pub fn run_mf_video_loop<C: Capture>(
     keyframe: Arc<AtomicBool>,
     video_tx: mpsc::Sender<Vec<u8>>,
     quality: Arc<AtomicU32>,
+    timings: Option<Arc<crate::capture::CaptureTimings>>,
 ) -> C {
     use crate::hwenc::{MfEncoder, MfEvent};
 
@@ -488,6 +720,9 @@ pub fn run_mf_video_loop<C: Capture>(
     let mut last_key = Instant::now();
     let mut cur_quality = quality.load(Ordering::Relaxed);
     let mut stats = VideoStats::new("MF");
+    if let Some(timings) = timings {
+        stats.attach_timings(timings);
+    }
 
     while !stop.load(Ordering::Relaxed) {
         let q = quality.load(Ordering::Relaxed);

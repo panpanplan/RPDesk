@@ -631,6 +631,21 @@ impl Manager {
             }
         };
         let display = Arc::new(display);
+        // 会话建立时先枚举当前屏幕支持的 OS 分辨率，供观看端「显示」菜单展示。
+        // CGDisplayCopyAllDisplayModes / EnumDisplaySettingsW 是可能耗时数十毫秒的
+        // 阻塞式系统调用，放到独立线程执行，避免卡住信令 async 循环；枚举完成后
+        // revision 推进，host 循环会自动补发 display_state。
+        {
+            let display = display.clone();
+            let key = display.active().key;
+            std::thread::Builder::new()
+                .name("rd-display-modes".to_string())
+                .spawn(move || match rd_core::displayctl::list_modes(&key) {
+                    Ok(modes) => display.set_modes(modes),
+                    Err(error) => eprintln!("display modes enumerate failed: {error}"),
+                })
+                .ok();
+        }
         let injector = match EnigoInjector::with_displays(display.clone()) {
             Ok(i) => Arc::new(Mutex::new(i)),
             Err(_) => {
@@ -685,6 +700,9 @@ impl Manager {
                 };
                 host.set_clipboard_receive(crate::settings::clipboard_receive(&app2));
                 host.set_clipboard_share(crate::settings::clipboard_share(&app2));
+                // 观看端静音消息经 host 写入此门控，音频线程据此跳过 Opus 编码。
+                let audio_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                host.set_audio_gate(audio_enabled.clone());
                 if crate::settings::remote_display_switch(&app2) {
                     host.set_display_selection(Some(display.clone()));
                 }
@@ -705,6 +723,8 @@ impl Manager {
                 // 弱网自适应后的实际捕获档，fps_cap 是自适应帧率上限，dropped 为发送丢帧计数。
                 let quality = Arc::new(std::sync::atomic::AtomicU32::new(1));
                 let effective_quality = Arc::new(std::sync::atomic::AtomicU32::new(1));
+                // 观看端显式选择远程分辨率后锁定采集尺寸；0=跟随画质/弱网自适应。
+                let resolution = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let fps_cap = Arc::new(std::sync::atomic::AtomicU32::new(30));
                 let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 rd_core::video::spawn_adaptive_controller(
@@ -716,24 +736,32 @@ impl Manager {
                     dropped.clone(),
                 );
                 let v_effective = effective_quality.clone();
+                let v_resolution = resolution.clone();
                 let v_fps = fps_cap.clone();
                 let v_dropped = dropped.clone();
                 let v_stop = stop.clone(); let v_bit = bitrate.clone(); let v_key = keyframe.clone();
                 std::thread::spawn(move || {
-                    let capture = match rd_core::capture::SwitchingCapture::new(display, v_key.clone()) {
-                        Ok(capture) => capture,
-                        Err(error) => {
-                            eprintln!("capture initialization failed: {error}");
-                            return;
-                        }
-                    };
-                    let capture = rd_core::capture::QualityCapture::new(capture, v_effective.clone());
+                    // 采集分项计时：统计行分别显示 grab（系统抓屏）与 resize（缩放）。
+                    let capture_timings = Arc::new(rd_core::capture::CaptureTimings::default());
                     // Windows：MF 硬编优先，循环内随画质/分辨率重建编码器；仅当 MF 初始不可用
                     // 或发生致命错误返回时，才在同线程用 OpenH264 软编兜底（fps 拉接口）。
                     // 自适应线程改写 v_effective 后，MF 循环经 capture.size() 检测尺寸并重建。
+                    // 平台采集器含 !Send 句柄，必须在实际驱动它的线程内创建。
                     #[cfg(windows)]
                     let capture = {
-                        let mut capture = capture;
+                        let switching = match rd_core::capture::SwitchingCapture::new(display, v_key.clone()) {
+                            Ok(capture) => capture,
+                            Err(error) => {
+                                eprintln!("capture initialization failed: {error}");
+                                return;
+                            }
+                        };
+                        let mut capture = rd_core::capture::QualityCapture::new(
+                            switching,
+                            v_effective.clone(),
+                            v_resolution.clone(),
+                        )
+                        .with_timings(capture_timings.clone());
                         capture = rd_core::video::run_mf_video_loop(
                             capture,
                             v_stop.clone(),
@@ -742,6 +770,7 @@ impl Manager {
                             v_key.clone(),
                             video_tx.clone(),
                             v_effective.clone(),
+                            Some(capture_timings.clone()),
                         );
                         if v_stop.load(Ordering::Relaxed) {
                             return;
@@ -787,10 +816,53 @@ impl Manager {
                             }
                         }
                     };
-                    rd_core::video::run_video_loop(capture, enc, v_stop, 30, v_bit, v_key, video_tx, v_fps, v_dropped);
+                    #[cfg(not(windows))]
+                    {
+                        // macOS/Linux：采集器（含 !Send 平台句柄）在独立采集线程内由工厂
+                        // 创建，与本编码线程构成深度 1 最新帧槽流水线，grab 与 enc 并行。
+                        let factory_timings = capture_timings.clone();
+                        let factory_key = v_key.clone();
+                        rd_core::video::run_video_loop_pipelined(
+                            move || {
+                                let switching =
+                                    rd_core::capture::SwitchingCapture::new(display, factory_key)?;
+                                let capture = rd_core::capture::QualityCapture::new(
+                                    switching,
+                                    v_effective,
+                                    v_resolution,
+                                )
+                                .with_timings(factory_timings);
+                                Ok(capture)
+                            },
+                            enc,
+                            v_stop,
+                            30,
+                            v_bit,
+                            v_key,
+                            video_tx,
+                            v_fps,
+                            v_dropped,
+                            Some(capture_timings),
+                        );
+                    }
+                    #[cfg(windows)]
+                    rd_core::video::run_video_loop(
+                        capture,
+                        enc,
+                        v_stop,
+                        30,
+                        v_bit,
+                        v_key,
+                        video_tx,
+                        v_fps,
+                        v_dropped,
+                        Some(capture_timings),
+                    );
                 });
                 // 音频线程：环回捕获 → opus 编码 → 送 run loop 转发。
-                let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+                // 有界通道（8 帧 ≈ 160ms）：网络/run loop 来不及消费时丢新帧，
+                // 与视频一致优先实时性，避免无界队列在阻塞时堆积内存与延迟。
+                let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>(8);
                 let audio_fb = rd_core::audio::FrameBuffer::default();
                 let audio_stop = stop.clone();
                 std::thread::spawn(move || {
@@ -809,16 +881,23 @@ impl Manager {
                         // 仅在攒满 20ms 真实样本时编码单声道帧；无新样本则跳过，不补零、不发静音包
                         // （Opus DTX 由编码器内部处理持续静音）。
                         if let Some(frame) = audio_fb.take_mono_frame_if_ready() {
-                            if let Ok(packet) = enc.encode(&frame) {
-                                if audio_tx.send(packet).is_err() {
-                                    break;
+                            // 观看端静音期间持续排空采集缓冲但跳过编码/发送，恢复时无积压爆音。
+                            if audio_enabled.load(Ordering::Relaxed) {
+                                if let Ok(packet) = enc.encode(&frame) {
+                                    match audio_tx.try_send(packet) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            // 接收端积压：丢弃这一实时音频帧。
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                    }
                                 }
                             }
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 });
-                if let Err(e) = host.run(injector, stop.clone(), bitrate, keyframe, quality, (1_000_000, 8_000_000), cand_rx, audio_rx, video_rx).await {
+                if let Err(e) = host.run(injector, stop.clone(), bitrate, keyframe, quality, resolution, (1_000_000, 8_000_000), cand_rx, audio_rx, video_rx).await {
                     eprintln!("host run ended: {e}");
                 }
                 stop.store(true, Ordering::Relaxed);
