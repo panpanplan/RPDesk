@@ -162,6 +162,41 @@ pub trait Capture {
     fn capture(&mut self) -> Result<RgbaImage, CaptureError>;
 }
 
+/// RGBA8 缩放到指定（通常为偶数）尺寸。远控视频帧率的关键路径：`image` 的 Triangle
+/// 通用卷积在 2560x1440→1920x1080 的 release 构建下约 139ms/帧（占整帧 66%）；
+/// 改用 fast_image_resize 的 SIMD 卷积（Lanczos3，对屏幕文字更锐利），失败时回退
+/// Triangle，保证任何环境下可用。
+pub fn resize_rgba(src: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
+    if src.width() == dst_w && src.height() == dst_h {
+        return src.clone();
+    }
+    match resize_rgba_fir(src, dst_w, dst_h) {
+        Ok(img) => img,
+        Err(error) => {
+            eprintln!("capture: fast_image_resize failed ({error}), fallback to Triangle");
+            image::imageops::resize(src, dst_w, dst_h, image::imageops::FilterType::Triangle)
+        }
+    }
+}
+
+fn resize_rgba_fir(src: &RgbaImage, dst_w: u32, dst_h: u32) -> Result<RgbaImage, String> {
+    use fast_image_resize::images::Image;
+    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+
+    let mut src_image = Image::new(src.width(), src.height(), PixelType::U8x4);
+    src_image.buffer_mut().copy_from_slice(src.as_raw());
+    let mut dst_image = Image::new(dst_w, dst_h, PixelType::U8x4);
+    // Lanczos3 在 AVX2/SSE4 下仍是个位数毫秒，且对屏幕文字/细线比 Bilinear 更锐利。
+    let options =
+        ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+    let mut resizer = Resizer::new();
+    resizer
+        .resize(&src_image, &mut dst_image, Some(&options))
+        .map_err(|e| e.to_string())?;
+    RgbaImage::from_raw(dst_w, dst_h, dst_image.into_vec())
+        .ok_or_else(|| "resized buffer has invalid length".to_string())
+}
+
 /// 画质档位由会话控制消息更新。高档使用显示器原生尺寸。
 pub struct QualityCapture<C> {
     inner: C,
@@ -194,7 +229,7 @@ impl<C: Capture> Capture for QualityCapture<C> {
         if (img.width(), img.height()) == (w, h) {
             Ok(img)
         } else {
-            Ok(image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle))
+            Ok(resize_rgba(&img, w, h))
         }
     }
 }
@@ -470,5 +505,15 @@ mod tests {
         assert_eq!(cap.size().unwrap(), (50, 40));
         let img = cap.capture().unwrap();
         assert_eq!((img.width(), img.height()), (50, 40));
+    }
+
+    #[test]
+    fn fast_resize_outputs_requested_dimensions() {
+        let src = RgbaImage::from_pixel(80, 60, image::Rgba([10, 20, 30, 255]));
+        let dst = resize_rgba(&src, 40, 30);
+        assert_eq!((dst.width(), dst.height()), (40, 30));
+        // 同尺寸走快速克隆路径，尺寸保持不变
+        let same = resize_rgba(&src, 80, 60);
+        assert_eq!((same.width(), same.height()), (80, 60));
     }
 }

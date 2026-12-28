@@ -34,7 +34,9 @@ impl OpenH264Encoder {
             .rate_control_mode(RateControlMode::Bitrate)
             .usage_type(UsageType::ScreenContentRealTime)
             .sps_pps_strategy(SpsPpsStrategy::IncreasingId)
-            .skip_frames(false);
+            // 开启帧跳过后 Bitrate 码控才真正生效（否则告警 bEnableFrameSkip=0,
+            // bitrate can't be controlled ...）；带宽充足时不会误跳。
+            .skip_frames(true);
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
             .map_err(|e| EncodeError::OpenH264(e.to_string()))?;
         Ok(Self {

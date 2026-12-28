@@ -6,3 +6,8 @@ app/src-tauri/gen/schemas
 devices.db
 .tmp-*
 *.log
+
+# 本地联调客户端数据、WebView2 缓存与诊断截图；work/loc.py 仍纳入版本管理
+/work/clients/
+/work/server/
+/work/*.png
