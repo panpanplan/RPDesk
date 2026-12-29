@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RPDesk 连接提示</title>
+  </head>
+  <body>
+    <svg class="icon-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">
+      <symbol id="i-window" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/><path d="M7 6.5h.01M10 6.5h.01"/></symbol>
+      <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M6.5 6.5a8 8 0 1 0 11 0"/></symbol>
+      <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    </svg>
+
+    <div id="bar" class="bar" role="status" aria-live="polite">
+      <div id="grip" class="bar-grip" title="按住可拖动提示条">
+        <span class="live-dot" aria-hidden="true"></span>
+        <div class="bar-text">
+          <strong>正在被远程控制</strong>
+          <small id="subtitle">已连接 00:00</small>
+        </div>
+      </div>
+      <div class="bar-actions">
+        <button id="show-main" class="bar-button" type="button" title="显示 RPDesk 主窗口">
+          <svg class="icon" aria-hidden="true"><use href="#i-window"/></svg>主窗口
+        </button>
+        <button id="disconnect" class="bar-button danger" type="button" title="结束当前被控会话">
+          <svg class="icon" aria-hidden="true"><use href="#i-power"/></svg><span id="disconnect-label">结束连接</span>
+        </button>
+        <button id="collapse" class="bar-button icon-only" type="button" title="收起提示条" aria-label="收起提示条">
+          <svg class="icon" aria-hidden="true"><use href="#i-minus"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="pill" class="pill" hidden title="悬停或点击展开提示条">
+      <span class="live-dot" aria-hidden="true"></span>
+      <span>远程控制中</span>
+      <time id="pill-time">00:00</time>
+    </div>
+
+    <script type="module" src="/src/host-bar.ts"></script>
+  </body>
+</html>

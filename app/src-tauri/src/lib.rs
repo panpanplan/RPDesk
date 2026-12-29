@@ -7,6 +7,7 @@ mod autostart;
 mod fixed_access;
 mod audit;
 mod local_files;
+mod host_bar;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -268,7 +269,7 @@ pub fn run() {
             let show = tauri::menu::MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
             let quit = tauri::menu::MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = tauri::menu::Menu::with_items(app, &[&show, &quit])?;
-            let mut tray = tauri::tray::TrayIconBuilder::new().menu(&menu).on_menu_event(|app, event| {
+            let mut tray = tauri::tray::TrayIconBuilder::with_id(host_bar::TRAY_ID).menu(&menu).on_menu_event(|app, event| {
                 match event.id.as_ref() {
                     "show" => {
                         if let Some(window) = app.get_webview_window("main") {
@@ -327,7 +328,9 @@ pub fn run() {
             settings::get_displays, settings::save_display,
             get_fixed_access, set_fixed_access, copy_fixed_secret, copy_host_code,
             get_access_log, rotate_fixed_access,
-            autostart::get_autostart, autostart::set_autostart
+            autostart::get_autostart, autostart::set_autostart,
+            host_bar::get_host_session, host_bar::host_bar_set_expanded, host_bar::host_bar_start_drag,
+            host_bar::host_bar_show_main, host_bar::host_bar_disconnect, host_bar::host_bar_close
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
