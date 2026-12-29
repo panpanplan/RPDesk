@@ -3,32 +3,40 @@
 /// 使用 Q8 定点整数系数（与 libyuv 等常用实现同一组 66/129/25、-38/-74/112、
 /// 112/-94/-18 系数），替代逐像素 f32 乘加 + `round()`：无浮点往返、便于 LLVM
 /// 自动向量化，且结果跨平台确定。调用方需保证宽高为偶数（MF 编码器要求）。
+///
+/// 实现拆成 Y 面与 UV 面两遍：Y 循环体无 `x%2/y%2` 分支，是连续 4 字节→1 字节
+/// 的紧映射，release 下可整体自动向量化；UV 按 2x2 块遍历（与历史单遍实现一致，
+/// 取每块左上角像素）。系数值域保证 Y∈[16,235]、U/V∈[16,240]，无需逐像素 clamp。
 pub fn rgba_to_nv12(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
     let w = w as usize;
     let h = h as usize;
     debug_assert!(w % 2 == 0 && h % 2 == 0, "NV12 requires even width/height");
     debug_assert_eq!(rgba.len(), w * h * 4);
     let mut out = vec![0u8; w * h * 3 / 2];
-    let uv_off = w * h;
-    let row_bytes = w * 4;
-    // 单遍扫描同时写 Y 与 2x2 子采样的 UV（与历史实现相同的遍历结构，避免两遍访存）。
-    for (y, row) in rgba.chunks_exact(row_bytes).enumerate().take(h) {
-        let y_row = y * w;
-        let uv_row = uv_off + (y / 2) * w;
-        for x in 0..w {
-            let i = x * 4;
-            let r = row[i] as i32;
-            let g = row[i + 1] as i32;
-            let b = row[i + 2] as i32;
-            let yy = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-            out[y_row + x] = yy.clamp(0, 255) as u8;
-            if y % 2 == 0 && x % 2 == 0 {
-                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                let uv = uv_row + x;
-                out[uv] = u.clamp(0, 255) as u8;
-                out[uv + 1] = v.clamp(0, 255) as u8;
-            }
+    let (y_plane, uv_plane) = out.split_at_mut(w * h);
+
+    // Y 面：逐像素定点转换，无分支、无插值。
+    for (px, y_out) in rgba.chunks_exact(4).zip(y_plane.iter_mut()) {
+        let r = px[0] as i32;
+        let g = px[1] as i32;
+        let b = px[2] as i32;
+        *y_out = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+    }
+
+    // UV 面：每 2x2 块取左上角像素，交错写入 U,V；NV12 行跨度等于 w 字节。
+    let uv_w = w / 2;
+    for by in 0..h / 2 {
+        let uv_row = &mut uv_plane[by * uv_w * 2..by * uv_w * 2 + w];
+        let src_row = by * 2;
+        for bx in 0..uv_w {
+            let i = (src_row * w + bx * 2) * 4;
+            let r = rgba[i] as i32;
+            let g = rgba[i + 1] as i32;
+            let b = rgba[i + 2] as i32;
+            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            uv_row[bx * 2] = u as u8;
+            uv_row[bx * 2 + 1] = v as u8;
         }
     }
     out
@@ -123,5 +131,48 @@ mod tests {
                 "NV12 byte {i} differs: integer={a} f32={b}"
             );
         }
+    }
+
+    /// 重构前的单遍 Q8 实现（含 clamp 与 x%2/y%2 分支），用于逐字节锁定
+    /// Y/UV 两遍重构的数值等价性。
+    fn legacy_single_pass_q8(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let mut out = vec![0u8; w * h * 3 / 2];
+        let uv_off = w * h;
+        let row_bytes = w * 4;
+        for (y, row) in rgba.chunks_exact(row_bytes).enumerate().take(h) {
+            let y_row = y * w;
+            let uv_row = uv_off + (y / 2) * w;
+            for x in 0..w {
+                let i = x * 4;
+                let r = row[i] as i32;
+                let g = row[i + 1] as i32;
+                let b = row[i + 2] as i32;
+                let yy = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+                out[y_row + x] = yy.clamp(0, 255) as u8;
+                if y % 2 == 0 && x % 2 == 0 {
+                    let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+                    let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                    let uv = uv_row + x;
+                    out[uv] = u.clamp(0, 255) as u8;
+                    out[uv + 1] = v.clamp(0, 255) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn split_pass_is_byte_identical_to_legacy() {
+        // 确定性 LCG 伪随机 RGBA（含 alpha=0/255 混合，转换不读 alpha）。
+        let (w, h) = (64usize, 36usize);
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        };
+        let rgba: Vec<u8> = (0..w * h * 4).map(|_| next()).collect();
+        let got = rgba_to_nv12(&rgba, w as u32, h as u32);
+        let want = legacy_single_pass_q8(&rgba, w, h);
+        assert_eq!(got, want, "split-pass NV12 differs from legacy single-pass");
     }
 }

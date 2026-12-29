@@ -9,10 +9,31 @@ mod audit;
 mod local_files;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use rtc::Manager;
 use tauri::State;
 use tauri::Manager as _;
 use tokio::sync::mpsc;
+
+/// 优雅退出是否已开始：托盘「退出」与 ExitRequested（Cmd+Q/系统注销）共用，
+/// 也用于放行清理完成后 app.exit(0) 触发的第二次 ExitRequested。
+static GRACEFUL_EXIT_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// 在独立线程执行被控会话优雅关停（带超时 join 媒体线程），完成后真正退出。
+/// 用 CAS 保证多条退出路径只触发一次。
+fn begin_graceful_exit(app: &tauri::AppHandle) {
+    if GRACEFUL_EXIT_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        app.state::<Arc<Manager>>().graceful_shutdown();
+        app.exit(0);
+    });
+}
 
 #[tauri::command]
 fn get_identity(manager: State<Arc<Manager>>) -> Option<String> {
@@ -219,7 +240,7 @@ pub fn run() {
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let manager = Arc::new(Manager::new(out_tx));
     let manager2 = manager.clone();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_autostart::Builder::new().app_name("RPDesk").build())
         .manage(manager)
         .manage(local_files::LocalFileState::new())
@@ -241,7 +262,7 @@ pub fn run() {
                             let _ = window.set_focus();
                         }
                     }
-                    "quit" => app.exit(0),
+                    "quit" => begin_graceful_exit(app),
                     _ => {}
                 }
             });
@@ -294,6 +315,17 @@ pub fn run() {
             get_access_log, rotate_fixed_access,
             autostart::get_autostart, autostart::set_autostart
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+    app.run(|app_handle, event| {
+        // Cmd+Q、系统注销与编程式 exit 都会触发 ExitRequested。首次请求先
+        // 阻止退出，在后台完成被控会话停止与媒体线程 join 后再 app.exit(0)；
+        // 清理完成后的第二次请求因 GRACEFUL_EXIT_STARTED 已置位而直接放行。
+        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            if !GRACEFUL_EXIT_STARTED.load(Ordering::SeqCst) {
+                api.prevent_exit();
+                begin_graceful_exit(app_handle);
+            }
+        }
+    });
 }

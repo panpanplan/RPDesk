@@ -24,6 +24,9 @@ struct HostPending {
 struct HostReg {
     stop: HashMap<String, Arc<AtomicBool>>,
     cand_tx: HashMap<String, mpsc::UnboundedSender<String>>,
+    /// 被控会话的 host/video/audio 线程句柄，供应用退出时带超时 join，
+    /// 保证采集/编码等 !Send 原生对象在其所属线程内释放。
+    handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 /// 来源设备 ID 是否在本账号绑定设备列表中（同账号免密的核心判定，抽成纯函数便于单测）。
@@ -309,6 +312,30 @@ impl Manager {
         inner.pending_target_code = None;
         inner.session_launch = None;
         inner.viewer_session = None;
+    }
+
+    /// 应用退出前的优雅关停：置位全部被控会话停止信号，并带超时回收
+    /// audio → video → host 线程。video 线程内部会先 join 采集线程，使
+    /// CoreGraphics/VideoToolbox 等 !Send 原生对象在其所属线程 drop，
+    /// 避免进程拆除时后台线程仍在原生调用中触发 SIGTRAP（退出码 133）。
+    pub fn graceful_shutdown(&self) {
+        let stops: Vec<Arc<AtomicBool>> = {
+            let reg = self.host_reg.lock().unwrap();
+            reg.stop.values().cloned().collect()
+        };
+        for stop in stops {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let handles: Vec<std::thread::JoinHandle<()>> = {
+            let reg = self.host_reg.lock().unwrap();
+            let mut handles = reg.handles.lock().unwrap();
+            std::mem::take(&mut *handles)
+        };
+        // 句柄按 host、video、audio 顺序压入；逆序弹出即 audio→video→host，
+        // 先停媒体生产/编码线程并释放原生资源，最后回收驱动 host.run 的线程。
+        for handle in handles.into_iter().rev() {
+            join_with_timeout(handle, Duration::from_secs(2));
+        }
     }
 
     pub fn refresh_code(&self, app: &AppHandle) -> String {
@@ -668,7 +695,7 @@ impl Manager {
         }
         // 专用 std 线程 + current-thread runtime：XcapCapture(Monitor) 非 Send，
         // 不能放要求 Send 的 async spawn；block_on 在当前线程驱动 async run 无 Send 约束。
-        std::thread::spawn(move || {
+        let host_handle = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -740,7 +767,7 @@ impl Manager {
                 let v_fps = fps_cap.clone();
                 let v_dropped = dropped.clone();
                 let v_stop = stop.clone(); let v_bit = bitrate.clone(); let v_key = keyframe.clone();
-                std::thread::spawn(move || {
+                let video_handle = std::thread::spawn(move || {
                     // 采集分项计时：统计行分别显示 grab（系统抓屏）与 resize（缩放）。
                     let capture_timings = Arc::new(rd_core::capture::CaptureTimings::default());
                     // Windows：MF 硬编优先，循环内随画质/分辨率重建编码器；仅当 MF 初始不可用
@@ -859,13 +886,20 @@ impl Manager {
                         Some(capture_timings),
                     );
                 });
+                host_reg
+                    .lock()
+                    .unwrap()
+                    .handles
+                    .lock()
+                    .unwrap()
+                    .push(video_handle);
                 // 音频线程：环回捕获 → opus 编码 → 送 run loop 转发。
                 // 有界通道（8 帧 ≈ 160ms）：网络/run loop 来不及消费时丢新帧，
                 // 与视频一致优先实时性，避免无界队列在阻塞时堆积内存与延迟。
                 let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>(8);
                 let audio_fb = rd_core::audio::FrameBuffer::default();
                 let audio_stop = stop.clone();
-                std::thread::spawn(move || {
+                let audio_handle = std::thread::spawn(move || {
                     let _cap = match rd_core::audio::LoopbackCapture::start(audio_fb.clone()) {
                         Ok(c) => c,
                         Err(e) => {
@@ -897,6 +931,13 @@ impl Manager {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 });
+                host_reg
+                    .lock()
+                    .unwrap()
+                    .handles
+                    .lock()
+                    .unwrap()
+                    .push(audio_handle);
                 if let Err(e) = host.run(injector, stop.clone(), bitrate, keyframe, quality, resolution, (1_000_000, 8_000_000), cand_rx, audio_rx, video_rx).await {
                     eprintln!("host run ended: {e}");
                 }
@@ -915,7 +956,25 @@ impl Manager {
                 let _ = app2.emit("host://ended", SessionPayload { session });
             });
         });
+        self.host_reg
+            .lock()
+            .unwrap()
+            .handles
+            .lock()
+            .unwrap()
+            .push(host_handle);
     }
+}
+
+/// 等待线程结束，最多 `timeout`；超时则放弃等待（仅用于进程退出路径，
+/// 残留线程会随进程终止），避免原生调用异常卡死退出流程。
+fn join_with_timeout(handle: std::thread::JoinHandle<()>, timeout: Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = handle.join();
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(timeout);
 }
 
 #[cfg(test)]
