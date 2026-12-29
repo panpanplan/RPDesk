@@ -348,6 +348,75 @@ async fn loopback_file_download() {
 }
 
 #[tokio::test]
+async fn loopback_file_transfer_disabled_when_setting_off() {
+    use rd_protocol::file_transfer::{FileReply, FileRequest};
+
+    // 与 setup_file_loopback 相同的样板，但刻意不调用 host.set_file_directory，
+    // 模拟被控端「允许远程文件管理与双向传输」开关关闭（默认状态）。
+    let directory = std::env::temp_dir().join(format!("rpdesk-loopback-off-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut viewer = Rtc::new(Instant::now());
+    viewer.add_local_candidate(Candidate::host(socket.local_addr().unwrap(), "udp").unwrap());
+    let mut changes = viewer.sdp_api();
+    let cid = changes.add_channel("files".into());
+    let (offer, pending) = changes.apply().unwrap();
+    let (mut host, answer) = HostSession::accept(
+        &offer.to_sdp_string(), &["127.0.0.1".parse().unwrap()], &rd_host::IceConfig::default(), |_| {},
+    ).await.unwrap();
+    // 开关关闭：rtc.rs 仅在 file_receive_enabled 时调用 set_file_directory(Some(..))。
+    viewer.sdp_api().accept_answer(pending, SdpAnswer::from_sdp_string(&answer).unwrap()).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let host_stop = stop.clone();
+    let (_cand_tx, cand_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_audio_tx, audio_rx) = tokio::sync::mpsc::channel(8);
+    let (_video_tx, video_rx) = tokio::sync::mpsc::channel(1);
+    let host_task = tokio::spawn(async move {
+        host.run(Arc::new(Mutex::new(RecordingInjector::default())), host_stop,
+            Arc::new(std::sync::atomic::AtomicU32::new(1_000_000)),
+            Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            (500_000, 4_000_000), cand_rx, audio_rx, video_rx)
+            .await
+            .map_err(|error| error.to_string())
+    });
+
+    let target = directory.to_string_lossy().into_owned();
+    let completed = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut buf = vec![0; 2000];
+        while Instant::now() < deadline {
+            for event in drive(&mut viewer, &socket, &mut buf) {
+                match event {
+                    Event::ChannelOpen(id, _) if id == cid => {
+                        // 模拟绕过 UI 的恶意主控：对真实存在的显式绝对路径发起列目录。
+                        let request = FileRequest::ListDir { req_id: 9, path: target.clone() };
+                        viewer.channel(cid).unwrap()
+                            .write(false, &serde_json::to_vec(&request).unwrap()).unwrap();
+                    }
+                    Event::ChannelData(message) if message.id == cid && !message.binary => {
+                        // 门控错误必须带回原 req_id，主控才能立即关联到被拒绝的请求。
+                        if let Ok(FileReply::Error { req_id, message, .. }) =
+                            serde_json::from_slice::<FileReply>(&message.data)
+                        {
+                            assert_eq!(req_id, 9, "error reply must echo request req_id");
+                            assert!(message.contains("未允许"), "unexpected error: {message}");
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }).await.unwrap();
+    stop.store(true, Ordering::Relaxed);
+    host_task.await.unwrap().unwrap();
+    assert!(completed, "disabled file request was not rejected");
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[tokio::test]
 async fn loopback_display_selection_rejects_unknown_display() {
     use rd_core::capture::{DisplayInfo, DisplaySelection};
     use rd_protocol::DisplayMessage;

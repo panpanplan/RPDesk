@@ -398,6 +398,8 @@ impl HostSession {
         let mut last_clipboard = None::<Instant>;
         let mut last_clipboard_read = None::<Instant>;
         let mut display_revision = None;
+        // 能力位（文件传输总开关）在 input 通道打开后独立推送一次；通道重开时复位。
+        let mut capabilities_sent = false;
         let (file_reply_tx, mut file_reply_rx) = mpsc::channel::<file_transfer::FileOutbound>(4);
         let mut file_reply_tx = Some(file_reply_tx);
         let mut file_channel = None;
@@ -426,8 +428,12 @@ impl HostSession {
                     Event::ChannelOpen(id, label) if label == "input" && input_channel.is_none() => {
                         input_channel = Some(id);
                         display_revision = None;
+                        capabilities_sent = false;
                     }
-                    Event::ChannelClose(id) if input_channel == Some(id) => { input_channel = None; }
+                    Event::ChannelClose(id) if input_channel == Some(id) => {
+                        input_channel = None;
+                        capabilities_sent = false;
+                    }
                     Event::ChannelOpen(id, label) if label == "mouse" && mouse_channel.is_none() => {
                         mouse_channel = Some(id);
                     }
@@ -445,12 +451,17 @@ impl HostSession {
                         let (tx, mut rx) = mpsc::channel::<(bool, Vec<u8>)>(4);
                         file_tx = Some(tx);
                         let replies = file_reply_tx.take().unwrap();
+                        // file_directory 仅在被控端「允许远程文件管理与双向传输」开启时被设置；
+                        // 其 Some/None 即总开关状态，FileSession 据此在入口拒绝一切操作。
                         let directory = self.file_directory.clone();
+                        let file_enabled = directory.is_some();
                         tokio::task::spawn_blocking(move || {
-                            let mut session = file_transfer::FileSession::new(directory);
+                            let mut session = file_transfer::FileSession::new(directory, file_enabled);
                             while let Some((binary, data)) = rx.blocking_recv() {
                                 for outbound in session.handle(binary, &data) {
-                                    if replies.blocking_send(outbound).is_err() { return; }
+                                    if replies.blocking_send(outbound).is_err() {
+                                        return;
+                                    }
                                 }
                             }
                         });
@@ -603,14 +614,31 @@ impl HostSession {
                 }
             }
 
+            // 能力位独立于显示器枚举/切屏开关：只要 input 通道打开就通告一次，
+            // 避免用户只开文件传输、关闭「允许远程切换屏幕」时文件按钮永远禁用。
+            if let Some(id) = input_channel {
+                if !capabilities_sent {
+                    let message = rd_protocol::DisplayMessage::Capabilities {
+                        file_transfer: self.file_directory.is_some(),
+                    };
+                    if let Some(mut channel) = self.rtc.channel(id) {
+                        if channel.write(false, &serde_json::to_vec(&message).unwrap_or_default()).is_ok() {
+                            capabilities_sent = true;
+                        }
+                    }
+                }
+            }
+
             if let (Some(id), Some(displays)) = (input_channel, &self.displays) {
                 let (revision, choices, selected, error) = displays.snapshot();
                 if display_revision != Some(revision) {
+                    let file_transfer = self.file_directory.is_some();
                     let message = rd_protocol::DisplayMessage::DisplayState {
                         displays: choices.into_iter().map(|d| rd_protocol::DisplayChoice {
                             key: d.key, name: d.name, width: d.width, height: d.height, primary: d.primary,
                         }).collect(), selected, error,
                         modes: displays.modes(),
+                        file_transfer,
                     };
                     if let Some(mut channel) = self.rtc.channel(id) {
                         if channel.write(false, &serde_json::to_vec(&message).unwrap_or_default()).is_ok() {

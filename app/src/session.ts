@@ -103,6 +103,19 @@ let dc: RTCDataChannel | null = null;
 // 高频鼠标移动走独立的不可靠无序通道；未打开时回退到可靠的 input 通道。
 let mouseDc: RTCDataChannel | null = null;
 let fileChannel: RTCDataChannel | null = null;
+// 被控端「允许远程文件管理与双向传输」能力位，由独立的 capabilities 消息通告
+// （display_state 也携带同值，兼容旧路径）。新会话能力位到达前保持 false；
+// 旧被控端不发该字段（display_state.file_transfer 为 undefined）时按兼容策略视为允许，
+// 最终安全强制始终在被控端 FileSession 入口完成，UI 禁用仅为可见性与体验。
+let remoteFileAllowed = false;
+const fileButtonDefaultTitle = openFileManagerButton.title;
+function updateFileManagerAvailability() {
+  const channelOpen = fileChannel?.readyState === "open";
+  openFileManagerButton.disabled = !channelOpen || !remoteFileAllowed;
+  openFileManagerButton.title = remoteFileAllowed
+    ? fileButtonDefaultTitle
+    : "被控端未在「设置 → 安全与隐私」中允许远程文件管理与双向传输";
+}
 let currentSession: string | null = null;
 let remoteAudio: HTMLAudioElement | null = null;
 let audioMuted = false;
@@ -465,7 +478,11 @@ function handleHostMessage(channel: RTCDataChannel, data: unknown) {
   let message: any;
   try { message = JSON.parse(data); } catch { return; }
   if (!message || typeof message !== "object") return;
-  if (message.type === "display_state" && Array.isArray(message.displays)
+  if (message.type === "capabilities") {
+    // 独立能力通告：不依赖被控端是否开启「允许远程切换屏幕」。
+    remoteFileAllowed = message.file_transfer === true;
+    updateFileManagerAvailability();
+  } else if (message.type === "display_state" && Array.isArray(message.displays)
       && typeof message.selected === "string") {
     displayStateReceived = true;
     clearTimeout(displayStateWatchdog);
@@ -479,6 +496,9 @@ function handleHostMessage(channel: RTCDataChannel, data: unknown) {
     sessionDisplay.disabled = false;
     sessionDisplayRow.hidden = sessionDisplay.options.length === 0;
     updateResolutionState(message);
+    // 仅显式 false 视为关闭；旧被控端缺字段（undefined）保持可用以兼容。
+    remoteFileAllowed = message.file_transfer !== false;
+    updateFileManagerAvailability();
   } else if (clipboardWrite && message.type === "clipboard_write_result" && message.request_id === clipboardWrite.id) {
     const text = clipboardWrite.text;
     clipboardWrite = null;
@@ -703,6 +723,7 @@ async function startViewer(session: string) {
   currentSession = session;
   pendingCandidates = [];
   remoteSet = false;
+  remoteFileAllowed = false;
   const iceServers = await invoke<any[]>("ice_servers");
   pc = new RTCPeerConnection({ iceServers });
   pc.addTransceiver("video", { direction: "recvonly" });
@@ -716,14 +737,14 @@ async function startViewer(session: string) {
   fileChannel = files;
   files.onopen = () => {
     if (fileChannel === files) {
-      openFileManagerButton.disabled = false;
       fileManager.setChannelOpen(true);
+      updateFileManagerAvailability();
     }
   };
   files.onclose = () => {
     if (fileChannel === files) {
-      openFileManagerButton.disabled = true;
       fileManager.setChannelOpen(false);
+      updateFileManagerAvailability();
     }
   };
   // 所有文件通道消息（JSON 控制/回复 + 下载二进制块）交给面板客户端统一路由。
@@ -815,7 +836,9 @@ function teardown(endedMessage?: string) {
   resolutionHint.textContent = "";
   fileManager.dispose();
   fileChannel = null;
+  remoteFileAllowed = false;
   openFileManagerButton.disabled = true;
+  openFileManagerButton.title = fileButtonDefaultTitle;
   pc?.close();
   pc = null;
   dc = null;
