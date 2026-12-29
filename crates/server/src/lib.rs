@@ -46,7 +46,26 @@ async fn ws_handler(
     } else {
         addr.ip()
     };
-    ws.on_upgrade(move |socket| handle_socket(socket, state, ip))
+    let secure = connection_secure(addr.ip(), *trusted, &headers);
+    ws.on_upgrade(move |socket| handle_socket(socket, state, ip, secure))
+}
+
+/// 判断信令连接是否具备传输安全：
+/// - 直连对端为本机回环（客户端与服务器同机，无跨网明文段）；
+/// - 直连对端是 RD_TRUSTED_PROXY 指定的可信反代，且 `X-Forwarded-Proto: https`
+///   （本服务不终结 TLS，远程明文直连一律视为不安全，拒绝其上的凭据传输）。
+fn connection_secure(peer: IpAddr, trusted: Option<IpAddr>, headers: &HeaderMap) -> bool {
+    if peer.is_loopback() {
+        return true;
+    }
+    if Some(peer) == trusted {
+        return headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().eq_ignore_ascii_case("https"))
+            .unwrap_or(false);
+    }
+    false
 }
 
 fn err_msg(e: HubError) -> ServerMessage {
@@ -59,7 +78,7 @@ fn err_msg(e: HubError) -> ServerMessage {
     ServerMessage::Error { code: code.into(), message: e.to_string() }
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: IpAddr) {
+async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: IpAddr, secure: bool) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMessage>();
 
@@ -87,6 +106,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: IpAddr) {
         let hub = &state.hub;
         match cm {
             ClientMessage::Account { request_id, action } => {
+                // 传输安全门控：明文密码只在安全连接（回环或 WSS）上接受，防止跨网明文嗅探。
+                if !secure
+                    && matches!(action, AccountAction::Register { .. } | AccountAction::Login { .. })
+                {
+                    let _ = tx.send(ServerMessage::AccountReply {
+                        request_id,
+                        result: Err("账号密码只能通过安全连接（wss://）传输".into()),
+                    });
+                    continue;
+                }
                 let Some(current) = my_id.clone() else {
                     let _ = tx.send(ServerMessage::AccountReply { request_id, result: Err("设备尚未注册".into()) });
                     continue;
@@ -130,6 +159,14 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: IpAddr) {
                 let _ = tx.send(ServerMessage::AccountReply { request_id, result });
             }
             ClientMessage::Register { id, secret_hash } => {
+                // secret_hash 本身即设备凭据：被截获者可在设备离线时冒充上线，同样只走安全连接。
+                if !secure {
+                    let _ = tx.send(ServerMessage::Error {
+                        code: "insecure".into(),
+                        message: "信令连接不安全，设备凭据拒绝传输：请改用 wss:// 或本机回环连接".into(),
+                    });
+                    continue;
+                }
                 if my_id.is_some() || secret_hash.as_deref().unwrap_or_default().is_empty() {
                     let _ = tx.send(err_msg(HubError::BadSecret));
                     continue;
@@ -188,4 +225,42 @@ pub async fn serve(listener: tokio::net::TcpListener, db_path: &str) -> std::io:
     let state = Arc::new(AppState { hub: Arc::new(Hub::new(db)) });
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers(proto: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(proto) = proto {
+            headers.insert("x-forwarded-proto", HeaderValue::from_str(proto).unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn loopback_direct_is_secure() {
+        assert!(connection_secure("127.0.0.1".parse().unwrap(), None, &headers(None)));
+        assert!(connection_secure("::1".parse().unwrap(), None, &headers(None)));
+    }
+
+    #[test]
+    fn remote_direct_is_insecure_even_with_forwarded_headers() {
+        assert!(!connection_secure("203.0.113.10".parse().unwrap(), None, &headers(None)));
+        // 未配置可信代理时，转发头可被任意客户端伪造，不得采信。
+        assert!(!connection_secure("203.0.113.10".parse().unwrap(), None, &headers(Some("https"))));
+    }
+
+    #[test]
+    fn trusted_proxy_follows_forwarded_proto() {
+        let proxy: IpAddr = "10.0.0.2".parse().unwrap();
+        assert!(connection_secure(proxy, Some(proxy), &headers(Some("https"))));
+        assert!(connection_secure(proxy, Some(proxy), &headers(Some("HTTPS"))));
+        assert!(!connection_secure(proxy, Some(proxy), &headers(Some("http"))));
+        assert!(!connection_secure(proxy, Some(proxy), &headers(None)));
+        // 来自其他地址的连接不因配置了可信代理而放行。
+        assert!(!connection_secure("10.0.0.3".parse().unwrap(), Some(proxy), &headers(Some("https"))));
+    }
 }

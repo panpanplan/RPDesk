@@ -39,7 +39,7 @@ impl GraphicsCaptureApiHandler for Cap {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let frames = Arc::new(Mutex::new(0u32));
     let mon = Monitor::primary()?;
     // 2.0.1 的 Settings::new 是 8 参数（新增 SecondaryWindow/MinimumUpdateInterval/DirtyRegion）

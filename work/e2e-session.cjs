@@ -9,6 +9,8 @@ const A_PORT = Number(process.env.A_CDP || 9331);
 const B_PORT = Number(process.env.B_CDP || 9332);
 const NO_SUBMIT = process.argv.includes('--no-submit');
 const SHOT = path.join(__dirname, 'session-e2e.png');
+// 与 app/src/main.ts 的 8 位无歧义验证码（去掉 0/O/1/I）校验保持一致。
+const CODE_RE = /^[2-9A-HJ-NP-Z]{8}$/;
 
 function getJSON(port, p) {
   return new Promise((resolve, reject) => {
@@ -124,12 +126,12 @@ const SESSION_STATE = `JSON.stringify({
   for (let i = 0; i < 20; i++) {
     aInfo = JSON.parse(await evalJs(A_PORT, aMain, READ_A));
     aInfo.id = (aInfo.id || '').replace(/\D/g, ''); // UI 显示为 "806 146 263"
-    if (/^\d{9}$/.test(aInfo.id) && /^\d{6}$/.test(aInfo.code)) break;
+    if (/^\d{9}$/.test(aInfo.id) && CODE_RE.test(aInfo.code)) break;
     await sleep(1000);
   }
   console.log('  A =', JSON.stringify(aInfo));
-  if (!/^\d{9}$/.test(aInfo.id) || !/^\d{6}$/.test(aInfo.code)) {
-    throw new Error('A 识别码/验证码尚未就绪');
+  if (!/^\d{9}$/.test(aInfo.id) || !CODE_RE.test(aInfo.code)) {
+    throw new Error('A 识别码/8 位验证码尚未就绪');
   }
 
   if (!NO_SUBMIT) {

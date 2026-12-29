@@ -83,15 +83,16 @@ function feedback(message: string, error = false) {
   viewerstatus.classList.toggle("error", error);
 }
 
-async function copyCredential(value: string) {
-  const digits = value.replace(/\D/g, "");
-  if (!digits) { toast("信息尚未就绪"); return; }
+async function copyCredential(value: string, digitsOnly = false) {
+  // 识别码只保留数字；一次性验证码是字母数字混合，不能按数字过滤。
+  const text = digitsOnly ? value.replace(/\D/g, "") : value.trim();
+  if (!text) { toast("信息尚未就绪"); return; }
   try {
-    await navigator.clipboard.writeText(digits);
+    await navigator.clipboard.writeText(text);
     toast("已复制到剪贴板");
   } catch {
     const input = document.createElement("textarea");
-    input.value = digits;
+    input.value = text;
     input.style.position = "fixed";
     input.style.opacity = "0";
     document.body.appendChild(input);
@@ -101,10 +102,16 @@ async function copyCredential(value: string) {
     toast(copied ? "已复制到剪贴板" : "复制失败，请手动选择文本");
   }
 }
-$("copy-id").addEventListener("click", () => void copyCredential(myid.textContent ?? ""));
-$("copy-code").addEventListener("click", () => void copyCredential(code.textContent ?? ""));
+$("copy-id").addEventListener("click", () => void copyCredential(myid.textContent ?? "", true));
+$("copy-code").addEventListener("click", async () => {
+  try { await invoke("copy_host_code"); toast("验证码已复制到剪贴板"); }
+  catch (error) { toast(`复制失败：${String(error)}`); }
+});
 target.addEventListener("input", () => { target.value = formatId(target.value); });
-remotecode.addEventListener("input", () => { remotecode.value = remotecode.value.toLowerCase().replace(/[^0-9a-f]/g, "").slice(0, 32); });
+// 允许 8 位无歧义大写验证码与 32 位 hex 固定密码的公共字符集；归一化和校验在提交时进行。
+remotecode.addEventListener("input", () => {
+  remotecode.value = remotecode.value.replace(/[^0-9A-Za-z]/g, "").slice(0, 32);
+});
 
 /* ---------------- 连接记录（会话窗口写入，主窗口渲染） ---------------- */
 
@@ -174,9 +181,11 @@ window.addEventListener("focus", renderHistory);
 $("connect-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const t = target.value.replace(/\D/g, "");
-  const c = remotecode.value.trim();
-  if (t.length !== 9 || !(/^[0-9]{6}$/.test(c) || /^[0-9a-f]{32}$/.test(c))) {
-    feedback("请输入 9 位识别码和 6 位验证码或 32 位固定密码", true);
+  // 归一化：验证码（8 位无歧义字符，不含 0/O/1/I）转大写；固定密码为 32 位小写 hex。
+  const raw = remotecode.value.trim();
+  const c = /^[0-9A-Fa-f]{32}$/.test(raw) ? raw.toLowerCase() : raw.toUpperCase();
+  if (t.length !== 9 || !(/^[2-9A-HJ-NP-Z]{8}$/.test(c) || /^[0-9a-f]{32}$/.test(c))) {
+    feedback("请输入 9 位识别码和 8 位验证码或 32 位固定密码", true);
     return;
   }
   connectButton.disabled = true;

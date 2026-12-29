@@ -51,7 +51,8 @@ pub enum FileRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FileReply {
-    /// 目录列表。`parent` 为 None 表示已到可浏览根（home 监狱下一般不会为 None）。
+    /// 目录列表。`parent` 为 None 表示已到共享根（监狱根）。
+    /// `home` 为共享根路径（默认接收目录），前端主页按钮据此返回。
     DirListing {
         req_id: u64,
         path: String,
