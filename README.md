@@ -231,6 +231,7 @@ cargo run --release -p rd-core --example mf_video_bench
 | [总体设计](docs/superpowers/specs/2026-12-22-remote-desktop-design.md) | 架构、协议与里程碑设计 |
 | [视频性能设计](docs/superpowers/specs/2026-12-23-video-perf-design.md) | 捕获/缩放/硬编管线与性能优化记录 |
 | [阶段 3 计划](docs/superpowers/plans/2026-12-25-phase3.md) · [阶段 4 计划](docs/superpowers/plans/2026-12-26-phase4-accounts.md) | 会话能力与账号体系的实施计划/验收范围 |
+| [阶段 5 计划](docs/superpowers/plans/2026-12-29-phase5-mobile.md) | Android / iOS 主控端开发计划 |
 
 ## 参与贡献
 
@@ -449,6 +450,7 @@ See the full [Usage Guide FAQ](docs/USAGE.md#常见问题) for more.
 | [Overall Design](docs/superpowers/specs/2026-12-22-remote-desktop-design.md) | Architecture, protocols and milestone design |
 | [Video Pipeline Design](docs/superpowers/specs/2026-12-23-video-perf-design.md) | Capture/scaling/hardware-encoder pipeline and performance notes |
 | [Phase 3 Plan](docs/superpowers/plans/2026-12-25-phase3.md) · [Phase 4 Plan](docs/superpowers/plans/2026-12-26-phase4-accounts.md) | Session features and accounts implementation plans / acceptance scope |
+| [Phase 5 Plan](docs/superpowers/plans/2026-12-29-phase5-mobile.md) | Android / iOS controller development plan |
 
 ## Contributing
 
