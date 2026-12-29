@@ -89,10 +89,15 @@ fn disconnect(session: String, manager: State<Arc<Manager>>) {
 }
 
 /// 创建（或聚焦已有的）独立远程会话窗口；连接参数暂存于 Manager，由会话页自行取走。
+///
+/// 必须是 `async` 命令：Windows 上在同步命令/事件处理器内同步创建 WebviewWindow 会与
+/// WebView2 初始化及主线程消息循环互等而死锁，表现为原生窗口已出现但 webview 一直停在
+/// `about:blank`，随后窗口 AppHang。官方文档要求创建窗口使用 async 命令或独立线程
+/// （tauri WebviewWindowBuilder Known issues / wry#583）。
 #[tauri::command]
-fn open_session_window(
+async fn open_session_window(
     app: tauri::AppHandle,
-    manager: State<Arc<Manager>>,
+    manager: State<'_, Arc<Manager>>,
     target: String,
     code: String,
 ) -> Result<(), String> {
@@ -105,13 +110,16 @@ fn open_session_window(
         return Err("会话窗口已打开".into());
     }
     manager.prepare_session_launch(target, code);
-    WebviewWindowBuilder::new(&app, "session", WebviewUrl::App("session.html".into()))
+    let window = WebviewWindowBuilder::new(&app, "session", WebviewUrl::App("session.html".into()))
         .title("RPDesk 远程会话")
         .inner_size(1280.0, 800.0)
         .min_inner_size(640.0, 420.0)
         .resizable(true)
         .build()
         .map_err(|e| format!("创建会话窗口失败: {e}"))?;
+    // 构建成功后显式前置焦点，确保提交连接后会话窗口位于主窗口之上。
+    let _ = window.show();
+    let _ = window.set_focus();
     Ok(())
 }
 
