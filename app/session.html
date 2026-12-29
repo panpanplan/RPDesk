@@ -49,17 +49,8 @@
         </div>
 
         <div class="tb-cluster">
-          <label class="tb-field">
-            <svg class="tb-icon" aria-hidden="true"><use href="#i-gauge"/></svg>
-            <span class="tb-label">画质</span>
-            <select id="session-quality" aria-label="会话画质">
-              <option value="smooth">流畅</option>
-              <option value="balanced">均衡</option>
-              <option value="high">高清</option>
-            </select>
-          </label>
           <button id="display-menu-button" class="tb-button" type="button"
-                  title="显示设置：缩放模式、远程分辨率、窗口适配与全屏"
+                  title="显示设置：画质、缩放模式、屏幕与分辨率、窗口适配与全屏"
                   aria-haspopup="menu" aria-expanded="false" aria-controls="display-menu">
             <svg class="tb-icon" aria-hidden="true"><use href="#i-monitor"/></svg>
             <span>显示</span>
@@ -126,7 +117,15 @@
           </button>
         </div>
         <div class="dm-section">
-          <div class="dm-title">远程屏幕与分辨率</div>
+          <div class="dm-title">画质、屏幕与分辨率</div>
+          <label class="dm-row">
+            <span>画质</span>
+            <select id="session-quality" aria-label="会话画质">
+              <option value="smooth">流畅 · 720p / 15fps</option>
+              <option value="balanced">均衡 · 1080p / 30fps</option>
+              <option value="high">高清 · 原生 / 30fps</option>
+            </select>
+          </label>
           <label id="session-display-row" class="dm-row" hidden>
             <span>显示器</span>
             <select id="session-display" aria-label="远程屏幕"></select>
