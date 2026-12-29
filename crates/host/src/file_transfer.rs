@@ -43,7 +43,10 @@ struct Download {
 
 /// files 通道的完整会话状态机：目录浏览 + 上传接收 + 下载发送（同一时刻至多一个传输任务）。
 pub(super) struct FileSession {
-    /// 空路径请求对应的默认目录（app 数据目录下的 received-files）；None 表示功能未开启。
+    /// 功能总开关：对应被控端「允许远程文件管理与双向传输」设置。
+    /// false 时一切请求（含显式路径的浏览/下载/上传）均在入口拒绝。
+    enabled: bool,
+    /// 空路径请求对应的默认目录（app 数据目录下的 received-files）；仅 enabled 时有意义。
     default_dir: Option<PathBuf>,
     /// 浏览监狱根：用户主目录；default_dir 若在主目录外（如自定义 RD_DATA_DIR）也加入允许根。
     roots: Vec<PathBuf>,
@@ -98,6 +101,14 @@ fn canonical_partial(path: &Path) -> PathBuf {
     base
 }
 
+/// 从 JSON 控制帧中尽力取出 req_id（解析失败/缺字段返回 None），
+/// 供错误回复关联观看端 pending RPC；不参与正常请求解析。
+fn extract_req_id(data: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(data)
+        .ok()
+        .and_then(|value| value.get("req_id").and_then(|id| id.as_u64()))
+}
+
 fn open_in_file_manager(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let program = "open";
@@ -113,7 +124,7 @@ fn open_in_file_manager(path: &Path) -> Result<(), String> {
 }
 
 impl FileSession {
-    pub(super) fn new(default_dir: Option<PathBuf>) -> Self {
+    pub(super) fn new(default_dir: Option<PathBuf>, enabled: bool) -> Self {
         let home = canonical_partial(&home_root());
         let mut roots = vec![home];
         if let Some(dir) = &default_dir {
@@ -122,7 +133,7 @@ impl FileSession {
                 roots.push(root);
             }
         }
-        Self { default_dir, roots, upload: None, download: None }
+        Self { enabled, default_dir, roots, upload: None, download: None }
     }
 
     /// 把观看端给出的路径（空串=默认目录，相对路径相对主目录）解析为监狱内的规范绝对路径。
@@ -155,12 +166,28 @@ impl FileSession {
                 // 与旧实现一致：任何协议/IO 错误都中止当前传输任务（Drop 清理临时文件）。
                 self.upload = None;
                 self.download = None;
-                vec![FileOutbound::Json(FileReply::error(message))]
+                // JSON 控制请求（ListDir/MkDir/BeginUpload/...）的拒绝/IO 错误必须带回原
+                // req_id：观看端按 req_id 关联 pending RPC，若回 req_id=0 只能等 20s 超时，
+                // 总开关关闭与路径越权等即时拒绝也无法快速提示。二进制分块没有 req_id，
+                // 仍走全局 error（观看端据此 reject ackWaiter）。
+                let reply = if binary {
+                    FileReply::error(message)
+                } else if let Some(req_id) = extract_req_id(data) {
+                    FileReply::error_for(req_id, message)
+                } else {
+                    FileReply::error(message)
+                };
+                vec![FileOutbound::Json(reply)]
             }
         }
     }
 
     fn process(&mut self, binary: bool, data: &[u8]) -> Result<Vec<FileOutbound>, String> {
+        // 总开关关闭：拒绝一切操作（包括显式绝对/相对路径的浏览、下载、上传与建目录），
+        // 不能只门控空路径默认目录——主目录监狱本身不构成用户授权。
+        if !self.enabled {
+            return Err("被控端未允许远程文件管理与传输".into());
+        }
         if binary {
             let upload = self.upload.as_mut().ok_or_else(|| "尚未开始上传".to_string())?;
             if data.is_empty() || data.len() > FILE_CHUNK_BYTES {
@@ -454,18 +481,71 @@ mod tests {
             assert!(!valid_file_name(name), "{name}");
         }
         assert!(valid_file_name("报告.txt"));
-        let mut session = FileSession::new(None);
-        assert!(matches!(
-            only_reply(&mut session, FileRequest::ListDir { req_id: 1, path: String::new() }),
-            FileReply::Error { .. }
-        ));
+        // 总开关关闭：即使不带默认目录，空路径与显式主目录路径都必须被拒，
+        // 且错误必须带回原 req_id（观看端才能立即结束 pending RPC，而非等超时）。
+        let mut session = FileSession::new(None, false);
+        match only_reply(&mut session, FileRequest::ListDir { req_id: 1, path: String::new() }) {
+            FileReply::Error { req_id, message, .. } => {
+                assert_eq!(req_id, 1);
+                assert!(message.contains("未允许"));
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+        match only_reply(&mut session, FileRequest::ListDir { req_id: 2, path: home_root().to_string_lossy().into_owned() }) {
+            FileReply::Error { req_id, message, .. } => {
+                assert_eq!(req_id, 2);
+                assert!(message.contains("未允许"));
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn disabled_switch_blocks_every_operation_even_with_explicit_existing_paths() {
+        let dir = std::env::temp_dir().join(format!("rpdesk-disabled-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("secret.txt");
+        fs::write(&file, b"sensitive").unwrap();
+        // 即使传入了有效默认目录，enabled=false 也必须整体拒绝（开关是总门控，而非仅默认目录门控）。
+        let mut session = FileSession::new(Some(dir.clone()), false);
+
+        let list = only_reply(&mut session, FileRequest::ListDir {
+            req_id: 1, path: dir.to_string_lossy().into_owned(),
+        });
+        assert!(matches!(list, FileReply::Error { req_id: 1, .. }));
+
+        let download = only_reply(&mut session, FileRequest::BeginDownload {
+            req_id: 2, path: file.to_string_lossy().into_owned(),
+        });
+        assert!(matches!(download, FileReply::Error { req_id: 2, .. }));
+
+        let mkdir = only_reply(&mut session, FileRequest::MkDir {
+            req_id: 3, parent: dir.to_string_lossy().into_owned(), name: "sub".into(),
+        });
+        assert!(matches!(mkdir, FileReply::Error { req_id: 3, .. }));
+
+        let upload = only_reply(&mut session, FileRequest::BeginUpload {
+            req_id: 4,
+            parent: dir.to_string_lossy().into_owned(),
+            name: "evil.txt".into(),
+            size: 1,
+            sha256: "0".repeat(64),
+            overwrite: false,
+        });
+        assert!(matches!(upload, FileReply::Error { req_id: 4, .. }));
+
+        // 拒绝不能产生任何文件系统副作用。
+        assert!(!dir.join("sub").exists());
+        assert!(!dir.join("evil.txt").exists());
+        assert!(fs::read_dir(&dir).unwrap().count() == 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn path_jail_blocks_traversal_and_outside_absolute_paths() {
         let dir = std::env::temp_dir().join(format!("rpdesk-jail-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join("inside")).unwrap();
-        let session = FileSession::new(Some(dir.clone()));
+        let session = FileSession::new(Some(dir.clone()), true);
         assert!(session.resolve("inside").is_ok());
         assert!(session.resolve("inside/../../").is_err());
         assert!(session.resolve("/etc").is_err());
@@ -482,7 +562,7 @@ mod tests {
         fs::create_dir_all(dir.join("alpha-dir")).unwrap();
         fs::write(dir.join("b.txt"), b"b").unwrap();
         fs::write(dir.join("a.txt"), b"a").unwrap();
-        let mut session = FileSession::new(Some(dir.clone()));
+        let mut session = FileSession::new(Some(dir.clone()), true);
         match only_reply(&mut session, FileRequest::ListDir { req_id: 7, path: dir.to_string_lossy().into_owned() }) {
             FileReply::DirListing { req_id, path, entries, .. } => {
                 assert_eq!(req_id, 7);
@@ -502,7 +582,7 @@ mod tests {
         let target_dir = root.join("incoming");
         fs::create_dir_all(&target_dir).unwrap();
         let data = b"hello world";
-        let mut session = FileSession::new(Some(root.clone()));
+        let mut session = FileSession::new(Some(root.clone()), true);
         let begin = FileRequest::BeginUpload {
             req_id: 1,
             parent: target_dir.to_string_lossy().into_owned(),
@@ -562,7 +642,7 @@ mod tests {
         fs::write(&source, &payload).unwrap();
         let expected_hash = hex::encode(Sha256::digest(&payload));
 
-        let mut session = FileSession::new(Some(dir.clone()));
+        let mut session = FileSession::new(Some(dir.clone()), true);
         let start = session.handle(
             false,
             &json(&FileRequest::BeginDownload {
@@ -624,7 +704,7 @@ mod tests {
     fn cleans_up_on_hash_failure_and_cancel() {
         let dir = std::env::temp_dir().join(format!("rpdesk-clean-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-        let mut session = FileSession::new(Some(dir.clone()));
+        let mut session = FileSession::new(Some(dir.clone()), true);
         let start = FileRequest::BeginUpload {
             req_id: 1,
             parent: dir.to_string_lossy().into_owned(),

@@ -34,6 +34,16 @@ pub enum DisplayMessage {
         /// 当前选中显示器支持的系统分辨率；为空表示平台/权限不支持枚举。
         #[serde(default)]
         modes: Vec<DisplayMode>,
+        /// 被控端是否开启「允许远程文件管理与双向传输」总开关；观看端据此启用文件入口。
+        /// 缺失（旧被控端）按 false 反序列化，安全强制仍以被控端 FileSession 门控为准。
+        #[serde(default)]
+        file_transfer: bool,
+    },
+    /// 被控端能力通告：input 通道打开后立即发送一次，与「允许远程切换屏幕」
+    /// 控制的 DisplayState 解耦——即使用户关闭屏幕切换，文件能力位仍能到达观看端。
+    Capabilities {
+        /// 被控端是否开启「允许远程文件管理与双向传输」总开关。
+        file_transfer: bool,
     },
 }
 
@@ -162,6 +172,7 @@ mod tests {
             selected: "1".into(),
             error: None,
             modes: vec![DisplayMode { width: 1920, height: 1080, refresh: Some(60) }],
+            file_transfer: true,
         };
         let value = serde_json::to_value(&state).unwrap();
         assert_eq!(value["type"], "display_state");
@@ -172,6 +183,13 @@ mod tests {
         });
         let parsed: DisplayMessage = serde_json::from_value(legacy).unwrap();
         assert!(matches!(parsed, DisplayMessage::DisplayState { modes, .. } if modes.is_empty()));
+
+        // 独立能力位消息：snake_case 标签且可往返。
+        let caps = DisplayMessage::Capabilities { file_transfer: false };
+        let json = serde_json::to_string(&caps).unwrap();
+        assert_eq!(json, r#"{"type":"capabilities","file_transfer":false}"#);
+        let back: DisplayMessage = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, DisplayMessage::Capabilities { file_transfer: false }));
     }
 
     #[test]
