@@ -48,12 +48,15 @@ pub(super) struct FileSession {
     enabled: bool,
     /// 空路径请求对应的默认目录（app 数据目录下的 received-files）；仅 enabled 时有意义。
     default_dir: Option<PathBuf>,
-    /// 浏览监狱根：用户主目录；default_dir 若在主目录外（如自定义 RD_DATA_DIR）也加入允许根。
+    /// 浏览/传输监狱根：只有 default_dir（共享目录）本身。
+    /// 开关开启后远程侧只能访问该目录内部，不再默认放开整个用户主目录。
     roots: Vec<PathBuf>,
     upload: Option<Upload>,
     download: Option<Download>,
 }
 
+/// 仅供测试：取用户主目录，用于验证共享目录之外的 home 路径会被监狱拒绝。
+#[cfg(test)]
 fn home_root() -> PathBuf {
     #[cfg(target_os = "windows")]
     if let Some(dir) = std::env::var_os("USERPROFILE") {
@@ -125,18 +128,16 @@ fn open_in_file_manager(path: &Path) -> Result<(), String> {
 
 impl FileSession {
     pub(super) fn new(default_dir: Option<PathBuf>, enabled: bool) -> Self {
-        let home = canonical_partial(&home_root());
-        let mut roots = vec![home];
-        if let Some(dir) = &default_dir {
-            let root = canonical_partial(dir);
-            if !roots.iter().any(|r| r == &root) {
-                roots.push(root);
-            }
-        }
+        // 监狱只包含指定的共享目录（默认接收目录）。此前这里把整个用户主目录加入 roots，
+        // 导致开关一开即暴露整个 home；现在共享目录之外的一切路径（含主目录）都会被拒。
+        let roots = default_dir
+            .as_ref()
+            .map(|dir| vec![canonical_partial(dir)])
+            .unwrap_or_default();
         Self { enabled, default_dir, roots, upload: None, download: None }
     }
 
-    /// 把观看端给出的路径（空串=默认目录，相对路径相对主目录）解析为监狱内的规范绝对路径。
+    /// 把观看端给出的路径（空串=默认目录，相对路径相对共享根）解析为监狱内的规范绝对路径。
     fn resolve(&self, input: &str) -> Result<PathBuf, String> {
         let trimmed = input.trim();
         let raw = if trimmed.is_empty() {
@@ -148,7 +149,10 @@ impl FileSession {
             if path.is_absolute() {
                 path
             } else {
-                self.roots[0].join(path)
+                self.roots
+                    .first()
+                    .ok_or_else(|| "路径超出允许访问的目录范围".to_string())?
+                    .join(path)
             }
         };
         let resolved = canonical_partial(&normalize_lexical(&raw));
@@ -443,7 +447,12 @@ impl FileSession {
             req_id,
             path: directory.to_string_lossy().into_owned(),
             parent,
-            home: self.roots[0].to_string_lossy().into_owned(),
+            // home 字段语义为「共享根」：前端的主页按钮据此回到共享目录。
+            home: self
+                .roots
+                .first()
+                .map(|root| root.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             entries,
         })
     }
@@ -553,6 +562,54 @@ mod tests {
         // 默认目录本身（可能位于 home 外的临时目录）始终可用。
         assert!(session.resolve("").is_ok());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shared_root_replaces_home_in_jail() {
+        // 指定共享目录后监狱只含该目录：真实存在的主目录与其他目录都必须被拒，
+        // 浏览（parent 链）、下载与上传均无法越出共享目录。
+        let shared = std::env::temp_dir().join(format!("rpdesk-shared-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&shared).unwrap();
+        let outside = std::env::temp_dir().join(format!("rpdesk-outside-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"sensitive").unwrap();
+
+        let mut session = FileSession::new(Some(shared.clone()), true);
+        assert!(session.resolve("").is_ok());
+        assert!(session.resolve(outside.to_string_lossy().as_ref()).is_err());
+        assert!(session.resolve(home_root().to_string_lossy().as_ref()).is_err());
+
+        let download = only_reply(&mut session, FileRequest::BeginDownload {
+            req_id: 1,
+            path: outside.join("secret.txt").to_string_lossy().into_owned(),
+        });
+        assert!(matches!(download, FileReply::Error { req_id: 1, .. }));
+        let upload = only_reply(&mut session, FileRequest::BeginUpload {
+            req_id: 2,
+            parent: outside.to_string_lossy().into_owned(),
+            name: "evil.txt".into(),
+            size: 1,
+            sha256: "0".repeat(64),
+            overwrite: false,
+        });
+        assert!(matches!(upload, FileReply::Error { req_id: 2, .. }));
+        assert!(!outside.join("evil.txt").exists());
+
+        // 列举共享根时 parent 必须为 None（无法继续向上），home 字段指向共享根。
+        match only_reply(&mut session, FileRequest::ListDir {
+            req_id: 3,
+            path: shared.to_string_lossy().into_owned(),
+        }) {
+            FileReply::DirListing { parent, home, .. } => {
+                assert!(parent.is_none());
+                // home 指向共享根本身（canonical 前缀差异忽略）。
+                let expected = canonical_partial(&shared).to_string_lossy().into_owned();
+                assert!(home == expected || home.ends_with("rpdesk-shared-"), "home={home}");
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        fs::remove_dir_all(&shared).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
     }
 
     #[test]

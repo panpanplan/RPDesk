@@ -8,7 +8,8 @@ use rd_core::input::EnigoInjector;
 use rd_host::{lan_ips, HostSession, IceConfig};
 use rd_ice::turn::{TurnConfig, TurnTransport};
 use rd_protocol::signaling::{
-    auth_response, gen_code, gen_nonce, AccountAction, AccountData, ClientMessage, ServerMessage, SignalPayload,
+    auth_response, gen_code, gen_nonce, AccountAction, AccountData, AUTH_ROLE_VIEWER, ClientMessage, ServerMessage,
+    SignalPayload,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -469,7 +470,7 @@ impl Manager {
             ServerMessage::Challenge { session, nonce } => {
                 let code = self.inner.lock().unwrap().viewer_code.get(&session).cloned();
                 if let Some(c) = code {
-                    let response = auth_response(&c, &nonce);
+                    let response = auth_response(&c, &nonce, &session, AUTH_ROLE_VIEWER);
                     self.send(ClientMessage::Auth { session, response });
                 }
             }
@@ -592,7 +593,7 @@ impl Manager {
             Some(p) => p.created.elapsed() < Duration::from_secs(60)
                 && {
                     use subtle::ConstantTimeEq;
-                    let expected = auth_response(password, &p.nonce);
+                    let expected = auth_response(password, &p.nonce, &session, AUTH_ROLE_VIEWER);
                     bool::from(expected.as_bytes().ct_eq(response.as_bytes()))
                 },
             None => false,
@@ -604,7 +605,7 @@ impl Manager {
             .get(&session)
             .map(|p| {
                 use subtle::ConstantTimeEq;
-                let empty_expected = auth_response("", &p.nonce);
+                let empty_expected = auth_response("", &p.nonce, &session, AUTH_ROLE_VIEWER);
                 bool::from(empty_expected.as_bytes().ct_eq(response.as_bytes()))
             })
             .unwrap_or(false);
@@ -991,7 +992,7 @@ mod tests {
             HostPending { peer: None, nonce: nonce.clone(), created: Instant::now() },
         );
         assert!(!manager.inner.lock().unwrap().claim_host("session"));
-        manager.handle_auth("session".into(), auth_response(&manager.code(), &nonce));
+        manager.handle_auth("session".into(), auth_response(&manager.code(), &nonce, "session", AUTH_ROLE_VIEWER));
         let mut inner = manager.inner.lock().unwrap();
         assert!(inner.claim_host("session"));
         assert!(!inner.claim_host("session"));
@@ -1023,10 +1024,10 @@ mod tests {
             inner.host_pending.insert("temporary".into(), HostPending { peer: None, nonce: nonce.clone(), created: Instant::now() });
             inner.code.clone()
         };
-        manager.handle_auth("temporary".into(), auth_response(&temporary, &nonce));
+        manager.handle_auth("temporary".into(), auth_response(&temporary, &nonce, "temporary", AUTH_ROLE_VIEWER));
         assert!(!manager.inner.lock().unwrap().claim_host("temporary"));
         manager.inner.lock().unwrap().host_pending.insert("fixed".into(), HostPending { peer: None, nonce: nonce.clone(), created: Instant::now() });
-        manager.handle_auth("fixed".into(), auth_response(&secret, &nonce));
+        manager.handle_auth("fixed".into(), auth_response(&secret, &nonce, "fixed", AUTH_ROLE_VIEWER));
         assert!(manager.inner.lock().unwrap().claim_host("fixed"));
     }
 
@@ -1041,7 +1042,7 @@ mod tests {
             inner.host_pending.insert("session".into(), HostPending { peer: None, nonce: nonce.clone(), created: Instant::now() });
             inner.code.clone()
         };
-        manager.handle_auth("session".into(), auth_response(&code, &nonce));
+        manager.handle_auth("session".into(), auth_response(&code, &nonce, "session", AUTH_ROLE_VIEWER));
         assert!(!manager.inner.lock().unwrap().claim_host("session"));
     }
 
@@ -1082,7 +1083,7 @@ mod tests {
             HostPending { peer: Some("111222333".into()), nonce: nonce.clone(), created: Instant::now() },
         );
         // 免密发起方在回退 Challenge 后提交的空验证码响应。
-        manager.handle_auth("session".into(), auth_response("", &nonce));
+        manager.handle_auth("session".into(), auth_response("", &nonce, "session", AUTH_ROLE_VIEWER));
         assert_eq!(manager.inner.lock().unwrap().auth_fails, 0);
         assert!(!manager.inner.lock().unwrap().host_authorized.contains_key("session"));
         let msg = rx.try_recv().expect("should still reply AuthResult bad_code");

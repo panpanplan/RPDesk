@@ -47,10 +47,10 @@ RPDesk 是一套类似 RustDesk / TeamViewer 的远程控制方案，全部核�
 - **键鼠远程控制**：enigo 键鼠注入与键位映射，会话工具栏可随时释放输入；支持多显示器枚举、显示器/分辨率切换，以及经被控端显式授权的会话内远程切屏。
 - **双栏文件管理器**：支持远程目录浏览、上传、下载与新建目录；32 KiB 分块流式传输，协议层单文件上限 16 GiB，SHA-256 校验；远程访问被限制在授权目录监狱内，文件功能由被控端总开关在 Rust 侧强制门控（默认关闭），而非仅隐藏界面按钮。
 - **剪贴板互通**：手动获取/发送不超过 8 KiB 的文本，可按需开启双向自动文本同步。
-- **账号与设备**：账号注册/登录（SQLite 持久化）、绑定本机、在线设备列表、重命名与解绑；支持 6 位一次性验证码，以及存入操作系统凭据库的固定密码用于无人值守访问。
+- **账号与设备**：账号注册/登录（SQLite 持久化）、绑定本机、在线设备列表、重命名与解绑；支持 8 位一次性验证码，以及存入操作系统凭据库的固定密码用于无人值守访问。
 - **NAT 穿透与中继**：标准 ICE/STUN/TURN 建链，P2P 直连优先，对称 NAT 自动走 coturn 中继；支持 UDP 被封网络下的 TCP/TLS TURN 兜底。
 - **自托管部署**：信令服务为单个 Rust 二进制 + 一个 SQLite 文件；`deploy/` 提供 docker compose 一键启动信令、Caddy 与 coturn，并附防火墙端口表与中继验证脚本说明。
-- **安全与审计**：验证码采用挑战-响应协议（`SHA256(code + nonce)`），信令服务器不见明文验证码；剪贴板、文件管理、远程切屏、固定密码均为显式开关且默认关闭；本地保存授权审计记录，固定密码可随时轮换。WebRTC 媒体与数据通道默认由 DTLS-SRTP 加密。
+- **安全与审计**：验证码采用挑战-响应协议（`HMAC-SHA256(secret, nonce || session || role)`），信令服务器不见明文验证码，响应绑定会话与角色防重放；信令服务在非安全连接上拒绝账号密码与设备凭据传输；剪贴板、文件管理、远程切屏、固定密码均为显式开关且默认关闭；本地保存授权审计记录，固定密码可随时轮换。WebRTC 媒体与数据通道默认由 DTLS-SRTP 加密。
 
 ## 架构与项目结构
 
@@ -205,8 +205,9 @@ cargo run --release -p rd-core --example mf_video_bench
 
 - 请仅在**设备所有者明确授权**后使用本软件进行远程控制。
 - 远程文件管理、剪贴板读取/写入/自动同步、远程切屏与固定密码均为**默认关闭的显式授权项**；其中文件总开关在被控端 Rust 会话入口强制拦截，不依赖前端按钮状态。
-- 6 位一次性验证码的挑战-响应协议仍存在离线枚举风险。将信令服务暴露到公网前，应升级认证协议并进行独立安全审查；公网务必使用 **WSS**、限制 8765 端口的直接暴露，并妥善保管 TURN 凭证。
+- 认证协议当前为过渡方案：8 位随机验证码 + `HMAC-SHA256(secret, nonce || session || role)` 挑战-响应，已绑定会话与角色并显著抬高离线枚举成本，但弱固定密码在恶意信令服务器面前仍可被离线穷举；彻底修复需迁移到 PAKE（SPAKE2/OPAQUE）。公网部署前应完成该升级并进行独立安全审查；公网务必使用 **WSS**（非安全连接上信令服务会拒绝账号密码与设备凭据传输）、限制 8765 端口的直接暴露，并妥善保管 TURN 凭证。
 - 固定密码与无人值守模式会带来长期访问风险：密码保存在操作系统凭据库中，应定期轮换，并检查本地授权记录。
+- 设备身份与固定密码均保存在操作系统凭据库（Windows 凭据管理器 / macOS Keychain / Linux Secret Service）；`identity.json` 只保存设备 ID，旧版明文身份文件在首次启动时自动迁移并覆盖清除 secret。Tauri 前端已启用 CSP。
 - WebRTC 媒体与数据通道默认经 DTLS-SRTP 加密；但 `ws://` 信令链路本身不加密，跨网络使用时请部署 WSS。
 
 ## 常见问题
@@ -265,10 +266,10 @@ The current release is **0.1.0**. Windows is the primary, end-to-end verified pl
 - **Keyboard & mouse control** — enigo-based input injection with key mapping; input can be released from the session toolbar at any time. Multi-monitor enumeration, display/resolution switching, and in-session remote display switching (explicitly authorized on the host).
 - **Dual-pane file manager** — browse remote directories, upload, download and create folders. Streaming 32 KiB chunks, up to 16 GiB per file at the protocol layer, SHA-256 verification. Remote paths are confined to a directory jail, and the file feature is hard-gated by a host-side master switch that defaults to **off** — not merely hidden in the UI.
 - **Clipboard** — manually fetch/send text up to 8 KiB, with optional bidirectional automatic text synchronization.
-- **Accounts & devices** — sign up / log in (persisted in SQLite), bind this machine, view the online device list, rename or unbind. Connect with a 6-digit one-time code, or use a fixed password stored in the OS credential manager for unattended access.
+- **Accounts & devices** — sign up / log in (persisted in SQLite), bind this machine, view the online device list, rename or unbind. Connect with an 8-character unambiguous one-time code, or use a fixed password stored in the OS credential manager for unattended access.
 - **NAT traversal & relay** — standard ICE/STUN/TURN establishment with P2P direct connection preferred; symmetric NAT falls back to a coturn relay, including TCP/TLS TURN for networks that block UDP.
 - **Self-hosted deployment** — the signaling server is a single Rust binary plus one SQLite file. `deploy/` provides docker compose for signaling + Caddy + coturn, along with firewall tables and relay verification notes.
-- **Security & audit** — the one-time code uses a challenge-response scheme (`SHA256(code + nonce)`), so the signaling server never sees the plaintext code. Clipboard, file management, remote display switching and fixed passwords are explicit, off-by-default switches. Authorization decisions are recorded in a local audit log and fixed passwords can be rotated at any time. WebRTC media and data channels are encrypted with DTLS-SRTP by default.
+- **Security & audit** — the one-time code uses a challenge-response scheme (`HMAC-SHA256(secret, nonce || session || role)`) bound to the session and role, so the signaling server never sees the plaintext code. Clipboard, file management, remote display switching and fixed passwords are explicit, off-by-default switches. Authorization decisions are recorded in a local audit log and fixed passwords can be rotated at any time. WebRTC media and data channels are encrypted with DTLS-SRTP by default.
 
 ## Architecture
 
@@ -422,7 +423,7 @@ cargo run --release -p rd-core --example mf_video_bench
 
 - Use this software for remote control **only with the explicit authorization of the device owner**.
 - Remote file management, clipboard read/write/automatic sync, remote display switching and fixed passwords are explicit, **off-by-default** grants. The file master switch is enforced at the host Rust session entry point and does not rely on frontend button state.
-- The 6-digit one-time code challenge-response protocol is still exposed to offline brute-force risk. Before exposing the signaling server to the public Internet, upgrade the authentication protocol and commission an independent security review. Always use **WSS**, avoid exposing port 8765 directly, and protect TURN credentials.
+- Authentication is still a transitional scheme: an 8-character random one-time code with `HMAC-SHA256(secret, nonce || session || role)` challenge-response bound to the session and role, which significantly raises offline enumeration cost. A weak fixed password can still be brute-forced offline by a malicious signaling server; a full fix requires migrating to PAKE (SPAKE2/OPAQUE). Complete that upgrade and commission an independent security review before exposing the signaling server to the public Internet. Always use **WSS** (on an insecure connection the signaling service refuses account passwords and device credentials), avoid exposing port 8765 directly, and protect TURN credentials.
 - Fixed passwords and unattended access carry long-term risk. Passwords are stored in the OS credential manager, should be rotated regularly, and authorization decisions should be reviewed in the local audit log.
 - WebRTC media and data channels are encrypted with DTLS-SRTP by default, but the `ws://` signaling channel itself is not. Use WSS across networks.
 

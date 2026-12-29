@@ -15,7 +15,7 @@ use windows::Win32::System::Com::*;
 const W: u32 = 1920;
 const H: u32 = 1080;
 
-fn main() -> Result<()> {
+pub fn main() -> Result<()> {
     unsafe {
         // CoInitializeEx 返回 HRESULT（非 Result），需 .ok()?；S_FALSE（已初始化）也算成功
         CoInitializeEx(Some(std::ptr::null()), COINIT_MULTITHREADED).ok()?;

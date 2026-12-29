@@ -232,6 +232,12 @@ fn copy_fixed_secret(manager: State<Arc<Manager>>) -> Result<(), String> {
     rd_core::clipboard::write_text(secret)
 }
 
+/// 原生复制当前一次性验证码：不依赖 WebView 的 navigator.clipboard 权限。
+#[tauri::command]
+fn copy_host_code(manager: State<Arc<Manager>>) -> Result<(), String> {
+    rd_core::clipboard::write_text(manager.code())
+}
+
 #[tauri::command]
 fn get_access_log(app: tauri::AppHandle) -> Result<Vec<audit::Entry>, String> {
     audit::recent(&settings::data_dir(&app)?.join("access.jsonl"))
@@ -319,7 +325,7 @@ pub fn run() {
             local_files::local_close_read, local_files::local_open_write, local_files::local_write_chunk,
             local_files::local_finish_write, local_files::local_cancel_write,
             settings::get_displays, settings::save_display,
-            get_fixed_access, set_fixed_access, copy_fixed_secret,
+            get_fixed_access, set_fixed_access, copy_fixed_secret, copy_host_code,
             get_access_log, rotate_fixed_access,
             autostart::get_autostart, autostart::set_autostart
         ])

@@ -9,7 +9,7 @@ use rd_core::color::rgba_to_nv12;
 use rd_core::hwenc::{MfEncoder, MfEvent};
 use std::time::{Duration, Instant};
 
-fn main() {
+pub fn main() {
     let mut cap = DxgiCapture::primary().expect("dxgi");
     let (w, h) = cap.size().unwrap();
     println!("capture size {w}x{h}");

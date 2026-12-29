@@ -39,7 +39,7 @@ const PANE_TEMPLATE = (kind: PaneKind, title: string) => `
     <div class="fm-pane-head">
       <span class="fm-pane-title">${title}</span>
       <div class="fm-tools">
-        <button type="button" class="fm-tool" data-act="${kind}-home" title="主目录" aria-label="主目录">
+        <button type="button" class="fm-tool" data-act="${kind}-home" title="${kind === "remote" ? "共享目录" : "主目录"}" aria-label="${kind === "remote" ? "共享目录" : "主目录"}">
           <svg class="fm-icon"><use href="#i-fm-home"/></svg>
         </button>
         <button type="button" class="fm-tool" data-act="${kind}-up" title="上一级" aria-label="上一级">
