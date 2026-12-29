@@ -481,7 +481,11 @@ listen<{ state: string }>("sig://state", (e) => {
 listen<{ id: string }>("sig://registered", (e) => { setIdentity(e.payload.id); });
 listen<{ code: string }>("host://code", (e) => { code.textContent = e.payload.code; });
 listen<{ session: string }>("host://incoming", () => { hoststatus.textContent = "收到连接请求，认证中…"; });
-listen<{ session: string }>("host://active", () => { hoststatus.textContent = "正在被远程控制"; });
+listen<{ session: string; peer?: string | null }>("host://active", (e) => {
+  hoststatus.textContent = e.payload.peer
+    ? `正在被远程控制 · 来自 ${formatId(e.payload.peer)}`
+    : "正在被远程控制";
+});
 listen<{ session: string }>("host://ended", () => { hoststatus.textContent = "等待连接"; });
 
 /* ---------------- 启动时拉取初始状态 ---------------- */

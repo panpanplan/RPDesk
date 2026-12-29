@@ -46,7 +46,12 @@ struct Inner {
     ice_cfg: IceConfig,
     host_pending: HashMap<String, HostPending>,
     host_authorized: HashMap<String, Instant>,
+    /// 已授权但尚未建立会话的来源设备 ID（session → peer），供连接提示条展示"谁在控制本机"。
+    host_peers: HashMap<String, String>,
     active_host: Option<String>,
+    /// 当前被控会话的来源设备 ID 与建立时间（Unix 秒），随会话结束清空。
+    host_peer: Option<String>,
+    host_since: u64,
     viewer_code: HashMap<String, String>,
     pending_target_code: Option<String>,
     // 独立会话窗口的启动参数（主窗口写入，会话窗口 take 走）。
@@ -68,6 +73,7 @@ impl Inner {
             return false;
         }
         self.active_host = Some(session.into());
+        self.host_peer = self.host_peers.remove(session);
         true
     }
 }
@@ -91,6 +97,14 @@ struct CodePayload {
 #[derive(Clone, Serialize)]
 struct SessionPayload {
     session: String,
+}
+/// 被控会话建立事件与 `get_host_session` 的展示数据。
+#[derive(Clone, Serialize)]
+pub struct HostSessionInfo {
+    pub session: String,
+    pub peer: Option<String>,
+    /// 会话建立的 Unix 秒；0 表示不可用，前端按当前时间兜底。
+    pub since: u64,
 }
 #[derive(Clone, Serialize)]
 struct AuthResultPayload {
@@ -143,7 +157,10 @@ impl Manager {
                 ice_cfg: ice_cfg_from_env(),
                 host_pending: HashMap::new(),
                 host_authorized: HashMap::new(),
+                host_peers: HashMap::new(),
                 active_host: None,
+                host_peer: None,
+                host_since: 0,
                 viewer_code: HashMap::new(),
                 pending_target_code: None,
                 session_launch: None,
@@ -234,6 +251,7 @@ impl Manager {
         inner.fixed_access_error = false;
         inner.host_pending.clear();
         inner.host_authorized.clear();
+        inner.host_peers.clear();
         inner.code = gen_code();
         let active = inner.active_host.clone();
         drop(inner);
@@ -253,6 +271,7 @@ impl Manager {
         inner.fixed_access = Some(secret);
         inner.host_pending.clear();
         inner.host_authorized.clear();
+        inner.host_peers.clear();
         let active = inner.active_host.clone();
         drop(inner);
         if let Some(session) = active { self.disconnect(&session); }
@@ -260,6 +279,20 @@ impl Manager {
     }
     pub fn state(&self) -> String {
         self.inner.lock().unwrap().state.clone()
+    }
+
+    /// 当前被控会话的展示信息，供连接提示条启动时补齐（事件早于窗口创建）。
+    pub fn active_host_info(&self) -> Option<HostSessionInfo> {
+        let inner = self.inner.lock().unwrap();
+        inner.active_host.as_ref().map(|session| HostSessionInfo {
+            session: session.clone(),
+            peer: inner.host_peer.clone(),
+            since: inner.host_since,
+        })
+    }
+
+    pub fn active_host_session(&self) -> Option<String> {
+        self.inner.lock().unwrap().active_host.clone()
     }
 
     pub fn ice_servers_json(&self) -> serde_json::Value {
@@ -309,6 +342,7 @@ impl Manager {
         inner.my_id = None;
         inner.host_pending.clear();
         inner.host_authorized.clear();
+        inner.host_peers.clear();
         inner.viewer_code.clear();
         inner.pending_target_code = None;
         inner.session_launch = None;
@@ -346,6 +380,7 @@ impl Manager {
         inner.code = code.clone();
         inner.host_pending.clear();
         inner.host_authorized.clear();
+        inner.host_peers.clear();
         drop(inner);
         let _ = app.emit("host://code", CodePayload { code: code.clone() });
         code
@@ -403,6 +438,7 @@ impl Manager {
         let mut inner = self.inner.lock().unwrap();
         inner.host_pending.remove(session);
         inner.host_authorized.remove(session);
+        inner.host_peers.remove(session);
         inner.viewer_code.remove(session);
     }
 
@@ -440,6 +476,8 @@ impl Manager {
                 let mut inner = self.inner.lock().unwrap();
                 inner.host_pending.retain(|_, p| p.created.elapsed() < Duration::from_secs(60));
                 inner.host_authorized.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+                let authorized: Vec<String> = inner.host_authorized.keys().cloned().collect();
+                inner.host_peers.retain(|session, _| authorized.contains(session));
                 if inner.active_host.is_some() || inner.host_pending.len() >= 128 {
                     drop(inner);
                     self.send(ClientMessage::Relay {
@@ -544,6 +582,7 @@ impl Manager {
             if allowed {
                 guard.host_pending.remove(&session);
                 guard.host_authorized.insert(session.clone(), Instant::now());
+                guard.host_peers.insert(session.clone(), peer.clone());
                 let audit_path = guard.audit_path.clone();
                 drop(guard);
                 if let Some(path) = audit_path {
@@ -617,6 +656,9 @@ impl Manager {
         let ok = ok && !locked && !inner.fixed_access_error && inner.active_host.is_none();
         if ok {
             inner.host_authorized.insert(session.clone(), Instant::now());
+            if let Some(peer) = &peer {
+                inner.host_peers.insert(session.clone(), peer.clone());
+            }
         }
         let audit_path = inner.audit_path.clone();
         drop(inner);
@@ -647,6 +689,7 @@ impl Manager {
             if !inner.claim_host(&session) {
                 return;
             }
+            inner.host_since = crate::host_bar::unix_secs();
         }
         let selected = crate::settings::selected_display(app);
         let display = match displays().and_then(|list| DisplaySelection::new(list, selected.as_deref())) {
@@ -741,7 +784,17 @@ impl Manager {
                     session: session.clone(),
                     payload: SignalPayload::Answer { sdp: answer },
                 });
-                let _ = app2.emit("host://active", SessionPayload { session: session.clone() });
+                let info = {
+                    let inner = inner.lock().unwrap();
+                    HostSessionInfo {
+                        session: session.clone(),
+                        peer: inner.host_peer.clone(),
+                        since: inner.host_since,
+                    }
+                };
+                let _ = app2.emit("host://active", info);
+                crate::host_bar::open(&app2);
+                crate::host_bar::set_tray_active(&app2, true);
                 // 视频线程：捕获器/编码器线程内创建（!Send 独占），BWE/关键帧经共享原子。
                 let (video_tx, video_rx) = mpsc::channel(4); // bounded 满丢帧
                 // 屏幕内容起步 4Mbps；运行期由 str0m BWE 在 1–8Mbps 区间回写（见 host.run）。
@@ -950,11 +1003,16 @@ impl Manager {
                 drop(reg);
                 let mut inner = inner.lock().unwrap();
                 inner.active_host = None;
+                inner.host_peer = None;
+                inner.host_since = 0;
+                inner.host_peers.remove(&session);
                 inner.code = gen_code();
                 let display_code = if inner.fixed_access_error { "凭据库不可用".into() }
                     else if inner.fixed_access.is_some() { "固定密码模式".into() } else { inner.code.clone() };
                 let _ = app2.emit("host://code", CodePayload { code: display_code });
                 let _ = app2.emit("host://ended", SessionPayload { session });
+                crate::host_bar::close(&app2);
+                crate::host_bar::set_tray_active(&app2, false);
             });
         });
         self.host_reg

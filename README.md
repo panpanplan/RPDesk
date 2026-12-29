@@ -38,8 +38,6 @@ RPDesk 是一套类似 RustDesk / TeamViewer 的远程控制方案，全部核�
 - **主控端**是 Tauri 2 桌面应用，界面为原生 TypeScript + Vite（无前端框架），通过 `str0m` WebRTC 接收画面与声音、发送控制消息；
 - **信令服务器** `rd-server` 基于 axum + SQLite，另有 `deploy/` 下的 Caddy（WSS 自动证书）+ coturn（STUN/TURN）Docker Compose 部署方案。
 
-当前版本为 **0.1.0**。Windows 是首选且经过完整端到端验证的平台；macOS 的屏幕捕获、VideoToolbox 硬编与权限代码已就位，但仍需真机验收。
-
 ## 功能特性
 
 - **高清屏幕共享**：Windows WGC 采集 + DXGI 取帧，Media Foundation H.264 硬件编码优先、OpenH264 软编兜底；`fast_image_resize` SIMD 缩放。三档画质一键切换：流畅 720p/15fps、均衡 1080p/30fps、高清 原生分辨率/30fps，码率随网络动态调整。
@@ -47,6 +45,7 @@ RPDesk 是一套类似 RustDesk / TeamViewer 的远程控制方案，全部核�
 - **键鼠远程控制**：enigo 键鼠注入与键位映射，会话工具栏可随时释放输入；支持多显示器枚举、显示器/分辨率切换，以及经被控端显式授权的会话内远程切屏。
 - **双栏文件管理器**：支持远程目录浏览、上传、下载与新建目录；32 KiB 分块流式传输，协议层单文件上限 16 GiB，SHA-256 校验；远程访问被限制在授权目录监狱内，文件功能由被控端总开关在 Rust 侧强制门控（默认关闭），而非仅隐藏界面按钮。
 - **剪贴板互通**：手动获取/发送不超过 8 KiB 的文本，可按需开启双向自动文本同步。
+- **被控端连接提示**：会话建立后弹出独立的置顶提示条，显示来源设备与已连接时长，可一键显示主窗口或结束会话；数秒后自动收起为屏幕顶部小胶囊，悬停可重新展开，托盘提示同步状态。
 - **账号与设备**：账号注册/登录（SQLite 持久化）、绑定本机、在线设备列表、重命名与解绑；支持 8 位一次性验证码，以及存入操作系统凭据库的固定密码用于无人值守访问。
 - **NAT 穿透与中继**：标准 ICE/STUN/TURN 建链，P2P 直连优先，对称 NAT 自动走 coturn 中继；支持 UDP 被封网络下的 TCP/TLS TURN 兜底。
 - **自托管部署**：信令服务为单个 Rust 二进制 + 一个 SQLite 文件；`deploy/` 提供 docker compose 一键启动信令、Caddy 与 coturn，并附防火墙端口表与中继验证脚本说明。
@@ -266,6 +265,7 @@ The current release is **0.1.0**. Windows is the primary, end-to-end verified pl
 - **Keyboard & mouse control** — enigo-based input injection with key mapping; input can be released from the session toolbar at any time. Multi-monitor enumeration, display/resolution switching, and in-session remote display switching (explicitly authorized on the host).
 - **Dual-pane file manager** — browse remote directories, upload, download and create folders. Streaming 32 KiB chunks, up to 16 GiB per file at the protocol layer, SHA-256 verification. Remote paths are confined to a directory jail, and the file feature is hard-gated by a host-side master switch that defaults to **off** — not merely hidden in the UI.
 - **Clipboard** — manually fetch/send text up to 8 KiB, with optional bidirectional automatic text synchronization.
+- **Host-side connection indicator** — once a session is established, a standalone always-on-top bar shows the connecting device and elapsed time, with shortcuts to reveal the main window or end the session; it collapses to a small pill after a few seconds and expands on hover, while the tray tooltip reflects the state.
 - **Accounts & devices** — sign up / log in (persisted in SQLite), bind this machine, view the online device list, rename or unbind. Connect with an 8-character unambiguous one-time code, or use a fixed password stored in the OS credential manager for unattended access.
 - **NAT traversal & relay** — standard ICE/STUN/TURN establishment with P2P direct connection preferred; symmetric NAT falls back to a coturn relay, including TCP/TLS TURN for networks that block UDP.
 - **Self-hosted deployment** — the signaling server is a single Rust binary plus one SQLite file. `deploy/` provides docker compose for signaling + Caddy + coturn, along with firewall tables and relay verification notes.
