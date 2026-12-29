@@ -208,26 +208,32 @@ defaultQuality.addEventListener("change", () => localStorage.setItem("defaultQua
 
 const clipboardStatus = $<HTMLElement>("clipboard-status");
 
-function setupSessionFlag(id: string, getCommand: string, saveCommand: string) {
+function setupSessionFlag(id: string, getCommand: string, saveCommand: string, status?: HTMLElement) {
+  const statusEl = status ?? clipboardStatus;
   const checkbox = $<HTMLInputElement>(id);
   checkbox.disabled = true;
   invoke<boolean>(getCommand).then(enabled => { checkbox.checked = enabled; })
-    .catch(error => { clipboardStatus.textContent = String(error); })
+    .catch(error => { statusEl.textContent = String(error); })
     .finally(() => { checkbox.disabled = false; });
   checkbox.addEventListener("change", async () => {
     const enabled = checkbox.checked;
     checkbox.disabled = true;
     try {
       await invoke(saveCommand, { enabled });
-      clipboardStatus.textContent = "已保存，下次会话生效。";
+      statusEl.textContent = "已保存，下次会话生效。";
     } catch (error) {
       checkbox.checked = !enabled;
-      clipboardStatus.textContent = String(error);
+      statusEl.textContent = String(error);
     } finally { checkbox.disabled = false; }
   });
 }
 setupSessionFlag("clipboard-share", "get_clipboard_share", "save_clipboard_share");
-setupSessionFlag("remote-display-switch", "get_remote_display_switch", "save_remote_display_switch");
+setupSessionFlag(
+  "remote-display-switch",
+  "get_remote_display_switch",
+  "save_remote_display_switch",
+  $("remote-display-status"),
+);
 
 /* ---------------- 设置：剪贴板接收 ---------------- */
 

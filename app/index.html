@@ -223,6 +223,12 @@
                     </div>
                     <p id="file-status" class="feedback settings-inline-status" role="status"></p>
 
+                    <div class="setting-row">
+                      <div class="setting-meta"><label for="remote-display-switch">允许远程切换屏幕</label><small>开启后，信任的主控端可在会话工具栏切换本机共享的显示器与远程分辨率（不修改系统持久显示配置）；设置在下次连接时生效。</small></div>
+                      <label class="switch setting-control"><input id="remote-display-switch" type="checkbox" /><span class="switch-track"></span></label>
+                    </div>
+                    <p id="remote-display-status" class="feedback settings-inline-status" role="status">关闭时主控端只能观看当前共享屏幕，无法远程切换显示器或分辨率。</p>
+
                     <div class="setting-subhead"><h3>固定密码与无人值守</h3></div>
                     <div class="setting-row">
                       <div class="setting-meta"><label for="fixed-access">启用固定密码和无人值守</label><small>启用后生成随机密码，替代一次性验证码。</small></div>
@@ -252,14 +258,10 @@
                   </section>
 
                   <section class="settings-panel card" data-panel="display" hidden>
-                    <div class="settings-panel-head"><h2>显示</h2><p>选择被控时共享的屏幕，以及是否允许主控端远程切换。</p></div>
+                    <div class="settings-panel-head"><h2>显示</h2><p>选择被控时共享的屏幕；是否允许主控端远程切换请在「安全与隐私」中设置。</p></div>
                     <div class="setting-row">
                       <div class="setting-meta"><label for="display-select">被控屏幕</label><small>多显示器时指定共享的屏幕。</small></div>
                       <select id="display-select" class="setting-control"><option value="">主屏幕</option></select>
-                    </div>
-                    <div class="setting-row">
-                      <div class="setting-meta"><label for="remote-display-switch">允许主控端在会话中切换屏幕</label><small>会话工具栏中可直接切换远程屏幕。</small></div>
-                      <label class="switch setting-control"><input id="remote-display-switch" type="checkbox" /><span class="switch-track"></span></label>
                     </div>
                     <div class="setting-actions">
                       <button id="save-display" class="secondary-button" type="button">保存屏幕</button>
