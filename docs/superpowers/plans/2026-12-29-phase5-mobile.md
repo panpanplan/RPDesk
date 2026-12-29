@@ -51,7 +51,7 @@
 - Spike A：Android WebView 的 `RTCPeerConnection` recvonly + 3 个 DataChannel + H.264 硬解，与现有 Windows 被控端互通（含 TURN 中继）。
 - Spike B：iOS 16+ WKWebView 同项验证（WKWebView 的 WebRTC 自 iOS 14.3 起可用，自定义协议安全上下文仍需实测），区分「完全可用 / 部分可用 / 不可用」并给出 D2 结论与 libwebrtc 备选路径工作量。
 - Spike C：Tauri 2 Mobile 的 `gen/android`、`gen/apple` 工程生成、静态库交叉编译、设备密钥存储与签名（`keystore.properties` / 开发签名）最小样例。
-- 验收：三项结果写入 `docs/superpowers/spikes/2026-12-30-m5-mobile-*.md`，含失败证据与决策；桌面 `cargo test --locked` 与 `pnpm build` 不回归。
+- 验收：结果写入 `docs/superpowers/spikes/`，含失败证据与决策；桌面 `cargo test --locked` 与 `pnpm build` 不回归。Spike C 已完成，见 [Android 工程与交叉编译结果](../spikes/2026-12-29-m5-android-scaffold-results.md)；Spike A/B 因缺 Android 设备与 macOS/Xcode 受阻。
 
 ### M5.1 可编译、可运行骨架
 

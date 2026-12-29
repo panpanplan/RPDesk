@@ -3,10 +3,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(desktop)]
 use rd_core::capture::{displays, DisplaySelection};
+#[cfg(desktop)]
 use rd_core::input::EnigoInjector;
+#[cfg(desktop)]
 use rd_host::{lan_ips, HostSession, IceConfig};
 use rd_ice::turn::{TurnConfig, TurnTransport};
+
+/// 移动 target 不编译 rd-host（其内部依赖桌面捕获/注入 crate），
+/// 但观看端 `ice_servers` 仍需要同一份 ICE 配置；此处给出等价的轻量结构。
+#[cfg(mobile)]
+#[derive(Clone, Default)]
+struct IceConfig {
+    stun_server: Option<String>,
+    turn: Option<TurnConfig>,
+}
 use rd_protocol::signaling::{
     auth_response, gen_code, gen_nonce, AccountAction, AccountData, AUTH_ROLE_VIEWER, ClientMessage, ServerMessage,
     SignalPayload,
@@ -680,6 +692,7 @@ impl Manager {
         });
     }
 
+    #[cfg(desktop)]
     fn start_host(&self, session: String, sdp: String, app: &AppHandle) {
         if sdp.is_empty() {
             return;
@@ -1022,6 +1035,16 @@ impl Manager {
             .lock()
             .unwrap()
             .push(host_handle);
+    }
+}
+
+/// 移动端仅作为观看端，不接受被控会话；收到误投的 Offer 直接关闭，
+/// 保持 on_message 的状态机在两端一致。
+#[cfg(mobile)]
+impl Manager {
+    fn start_host(&self, session: String, _sdp: String, _app: &AppHandle) {
+        eprintln!("[mobile] host offer rejected (viewer-only build): {session}");
+        self.disconnect(&session);
     }
 }
 

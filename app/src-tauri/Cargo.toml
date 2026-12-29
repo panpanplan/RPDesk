@@ -13,13 +13,10 @@ tauri-build = { version = "2", features = [] }
 serde_json = { workspace = true }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-autostart = "2"
+tauri = { version = "2" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rd-protocol = { workspace = true }
-rd-core = { workspace = true }
-rd-host = { workspace = true }
 rd-ice = { workspace = true }
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
@@ -29,6 +26,14 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 uuid = { workspace = true }
 subtle = "2"
+
+# 被控端能力（采集/编码/输入注入）与托盘、自启插件只在桌面 target 编译。
+# Tauri 的 tauri-build 会按 target 发出 cfg(desktop)/cfg(mobile) 别名，Rust 侧用同一组 cfg 门控。
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+rd-core = { workspace = true }
+rd-host = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 keyring = { version = "3", features = ["apple-native", "windows-native"] }

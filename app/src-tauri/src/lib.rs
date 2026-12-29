@@ -1,27 +1,38 @@
+// 移动端是纯观看端：共享信令状态机里被控端专属字段/方法在该 target 下未使用，
+// 仅为保持两端状态机一致而保留，静默其 dead_code 警告。
+#![cfg_attr(mobile, allow(dead_code))]
+
 mod rtc;
 mod signaling;
 mod permissions;
-mod instance;
 mod settings;
-mod autostart;
 mod fixed_access;
 mod audit;
 mod local_files;
+#[cfg(desktop)]
+mod instance;
+#[cfg(desktop)]
+mod autostart;
+#[cfg(desktop)]
 mod host_bar;
 
 use std::sync::Arc;
+#[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use rtc::Manager;
 use tauri::State;
+#[cfg(desktop)]
 use tauri::Manager as _;
 use tokio::sync::mpsc;
 
 /// 优雅退出是否已开始：托盘「退出」与 ExitRequested（Cmd+Q/系统注销）共用，
 /// 也用于放行清理完成后 app.exit(0) 触发的第二次 ExitRequested。
+#[cfg(desktop)]
 static GRACEFUL_EXIT_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// 在独立线程执行被控会话优雅关停（带超时 join 媒体线程），完成后真正退出。
 /// 用 CAS 保证多条退出路径只触发一次。
+#[cfg(desktop)]
 fn begin_graceful_exit(app: &tauri::AppHandle) {
     if GRACEFUL_EXIT_STARTED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -95,6 +106,7 @@ fn disconnect(session: String, manager: State<Arc<Manager>>) {
 /// WebView2 初始化及主线程消息循环互等而死锁，表现为原生窗口已出现但 webview 一直停在
 /// `about:blank`，随后窗口 AppHang。官方文档要求创建窗口使用 async 命令或独立线程
 /// （tauri WebviewWindowBuilder Known issues / wry#583）。
+#[cfg(desktop)]
 #[tauri::command]
 async fn open_session_window(
     app: tauri::AppHandle,
@@ -125,6 +137,7 @@ async fn open_session_window(
 }
 
 /// 切换/查询会话窗口原生全屏。fullscreen=None 时只查询当前状态。
+#[cfg(desktop)]
 #[tauri::command]
 fn session_set_fullscreen(app: tauri::AppHandle, fullscreen: Option<bool>) -> Result<bool, String> {
     let window = app.get_webview_window("session").ok_or("会话窗口不存在")?;
@@ -136,6 +149,7 @@ fn session_set_fullscreen(app: tauri::AppHandle, fullscreen: Option<bool>) -> Re
 
 /// 按远程画面的物理像素调整会话窗口客户区（RustDesk「适配窗口大小」）。
 /// 超出当前显示器工作区时等比钳制，并补偿标题栏/边框尺寸，最后居中。
+#[cfg(desktop)]
 #[tauri::command]
 fn session_adjust_size(
     app: tauri::AppHandle,
@@ -193,6 +207,7 @@ fn take_session_launch(manager: State<Arc<Manager>>) -> Option<rtc::SessionLaunc
 }
 
 /// 会话窗口内点击断开：先断开观看会话，再关闭窗口（关闭事件会幂等再清理一次）。
+#[cfg(desktop)]
 #[tauri::command]
 fn close_session_window(app: tauri::AppHandle, manager: State<Arc<Manager>>) {
     manager.session_window_closing();
@@ -201,16 +216,19 @@ fn close_session_window(app: tauri::AppHandle, manager: State<Arc<Manager>>) {
     }
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 fn read_clipboard_text() -> Result<String, String> {
     rd_core::clipboard::read_text()
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 fn write_clipboard_text(text: String) -> Result<(), String> {
     rd_core::clipboard::write_text(text)
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 fn read_optional_clipboard_text() -> Result<Option<String>, String> {
     rd_core::clipboard::read_optional_text()
@@ -227,6 +245,7 @@ fn set_fixed_access(app: tauri::AppHandle, manager: State<Arc<Manager>>, enabled
     Ok(())
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 fn copy_fixed_secret(manager: State<Arc<Manager>>) -> Result<(), String> {
     let secret = manager.fixed_access().ok_or("固定密码未启用")?;
@@ -234,6 +253,7 @@ fn copy_fixed_secret(manager: State<Arc<Manager>>) -> Result<(), String> {
 }
 
 /// 原生复制当前一次性验证码：不依赖 WebView 的 navigator.clipboard 权限。
+#[cfg(desktop)]
 #[tauri::command]
 fn copy_host_code(manager: State<Arc<Manager>>) -> Result<(), String> {
     rd_core::clipboard::write_text(manager.code())
@@ -249,23 +269,28 @@ fn rotate_fixed_access(manager: State<Arc<Manager>>) -> Result<(), String> {
     manager.rotate_fixed_access()
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Select the TLS provider before any WebSocket connection is created.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let manager = Arc::new(Manager::new(out_tx));
     let manager2 = manager.clone();
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_autostart::Builder::new().app_name("RPDesk").build())
+    let builder = tauri::Builder::default()
         .manage(manager)
         .manage(local_files::LocalFileState::new())
         .setup(move |app| {
-            if !instance::acquire(app)? {
-                app.handle().exit(0);
-                return Ok(());
+            #[cfg(desktop)]
+            {
+                if !instance::acquire(app)? {
+                    app.handle().exit(0);
+                    return Ok(());
+                }
             }
             let data_dir = settings::data_dir(app.handle()).map_err(std::io::Error::other)?;
             manager2.load_fixed_access(&data_dir);
+            #[cfg(desktop)]
+            {
             let show = tauri::menu::MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
             let quit = tauri::menu::MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = tauri::menu::Menu::with_items(app, &[&show, &quit])?;
@@ -285,6 +310,7 @@ pub fn run() {
                 tray = tray.icon(icon.clone());
             }
             tray.build(app)?;
+            }
             let handle = app.handle().clone();
             let url = settings::server_url(app.handle());
             tauri::async_runtime::spawn(async move {
@@ -292,6 +318,10 @@ pub fn run() {
             });
             Ok(())
         })
+        ;
+    #[cfg(desktop)]
+    let builder = builder
+        .plugin(tauri_plugin_autostart::Builder::new().app_name("RPDesk").build())
         .on_window_event(|window, event| {
             match window.label() {
                 "main" => {
@@ -309,15 +339,16 @@ pub fn run() {
                 }
                 _ => {}
             }
-        })
+        });
+    let app = builder
         .invoke_handler(tauri::generate_handler![
             get_identity, get_code, get_state, account_action, refresh_code, viewer_request, viewer_signal, viewer_candidate, ice_servers, disconnect,
-            open_session_window, take_session_launch, close_session_window,
-            session_set_fullscreen, session_adjust_size,
+            #[cfg(desktop)] open_session_window, take_session_launch, #[cfg(desktop)] close_session_window,
+            #[cfg(desktop)] session_set_fullscreen, #[cfg(desktop)] session_adjust_size,
             permissions::permission_status, permissions::open_permission_settings,
             settings::get_server_url, settings::save_server_url,
-            settings::get_clipboard_receive, settings::save_clipboard_receive, read_clipboard_text,
-            write_clipboard_text, read_optional_clipboard_text, settings::get_clipboard_share, settings::save_clipboard_share,
+            settings::get_clipboard_receive, settings::save_clipboard_receive, #[cfg(desktop)] read_clipboard_text,
+            #[cfg(desktop)] write_clipboard_text, #[cfg(desktop)] read_optional_clipboard_text, settings::get_clipboard_share, settings::save_clipboard_share,
             settings::get_remote_display_switch, settings::save_remote_display_switch,
             settings::get_same_account_free, settings::save_same_account_free,
             settings::get_file_receive, settings::save_file_receive,
@@ -325,15 +356,16 @@ pub fn run() {
             local_files::local_hash_file, local_files::local_open_read, local_files::local_read_chunk,
             local_files::local_close_read, local_files::local_open_write, local_files::local_write_chunk,
             local_files::local_finish_write, local_files::local_cancel_write,
-            settings::get_displays, settings::save_display,
-            get_fixed_access, set_fixed_access, copy_fixed_secret, copy_host_code,
+            #[cfg(desktop)] settings::get_displays, #[cfg(desktop)] settings::save_display,
+            get_fixed_access, set_fixed_access, #[cfg(desktop)] copy_fixed_secret, #[cfg(desktop)] copy_host_code,
             get_access_log, rotate_fixed_access,
-            autostart::get_autostart, autostart::set_autostart,
-            host_bar::get_host_session, host_bar::host_bar_set_expanded, host_bar::host_bar_start_drag,
-            host_bar::host_bar_show_main, host_bar::host_bar_disconnect, host_bar::host_bar_close
+            #[cfg(desktop)] autostart::get_autostart, #[cfg(desktop)] autostart::set_autostart,
+            #[cfg(desktop)] host_bar::get_host_session, #[cfg(desktop)] host_bar::host_bar_set_expanded, #[cfg(desktop)] host_bar::host_bar_start_drag,
+            #[cfg(desktop)] host_bar::host_bar_show_main, #[cfg(desktop)] host_bar::host_bar_disconnect, #[cfg(desktop)] host_bar::host_bar_close
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
+    #[cfg(desktop)]
     app.run(|app_handle, event| {
         // Cmd+Q、系统注销与编程式 exit 都会触发 ExitRequested。首次请求先
         // 阻止退出，在后台完成被控会话停止与媒体线程 join 后再 app.exit(0)；
@@ -345,4 +377,6 @@ pub fn run() {
             }
         }
     });
+    #[cfg(mobile)]
+    app.run(|_app_handle, _event| {});
 }

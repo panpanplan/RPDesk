@@ -12,3 +12,12 @@ devices.db
 /work/gui-test/
 /work/server/
 /work/*.png
+
+# 移动端签名材料与本地 Gradle 配置（gen/android/.gitignore 另有同类规则）
+*.jks
+*.keystore
+*.p12
+*.mobileprovision
+**/keystore.properties
+**/key.properties
+**/local.properties

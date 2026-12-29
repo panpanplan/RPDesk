@@ -116,11 +116,13 @@ pub fn selected_display(app: &tauri::AppHandle) -> Option<String> {
     if key.is_empty() { None } else { Some(key.to_string()) }
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn get_displays(app: tauri::AppHandle) -> Result<(Vec<rd_core::capture::DisplayInfo>, Option<String>), String> {
     Ok((rd_core::capture::displays().map_err(|e| e.to_string())?, selected_display(&app)))
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub fn save_display(app: tauri::AppHandle, key: String) -> Result<(), String> {
     if !key.is_empty() { rd_core::capture::select_display(Some(&key)).map_err(|e| e.to_string())?; }
