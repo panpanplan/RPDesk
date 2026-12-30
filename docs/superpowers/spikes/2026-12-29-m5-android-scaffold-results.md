@@ -39,7 +39,9 @@ cargo check --target aarch64-linux-android -p remote-desktop-app
 
 `app/src-tauri/Cargo.toml` 把 `rd-core`、`rd-host`、`tauri-plugin-autostart` 和 `tray-icon` feature 限定在桌面 target；`lib.rs`、`rtc.rs`、`settings.rs` 用 `tauri-build` 提供的 `cfg(desktop)`/`cfg(mobile)` 隔离桌面专属模块、命令与被控会话编排。移动端保留同一套信令状态机、`ice_servers` 配置（`rtc.rs` 内等价的轻量 `IceConfig`）与观看端命令，并新增 `#[cfg_attr(mobile, tauri::mobile_entry_point)]` 作为移动入口。误投的被控 Offer 在移动 target 上直接关闭会话。
 
-## 后续
+## 闭环状态与未闭环项
+
+本文件对应的 Spike C 已闭环，环境坑与 cfg 门控证据登记在 [阶段 5 计划第 8 节「执行进度台账」](../plans/2026-12-29-phase5-mobile.md)。仍未闭环：
 
 - Spike A 已完成；有 macOS 构建机后补 Spike B 并给出 D2 结论（libwebrtc 备选已批准）。
 - M5.1 剩余：D4 设备密钥的 Android Keystore / iOS Keychain 落地（Android 当前是应用私有目录 0600 + 禁止备份的临时方案）、M5.3 完整触摸能力。

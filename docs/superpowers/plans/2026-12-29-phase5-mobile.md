@@ -46,6 +46,8 @@
 
 ## 4. 里程碑
 
+> 各里程碑当前的已闭环 / 未闭环状态与证据统一记在第 8 节「执行进度台账」。
+
 ### M5.0 技术验证（阻塞后续，先出结论）
 
 - Spike A：Android WebView 的 `RTCPeerConnection` recvonly + 3 个 DataChannel + H.264 硬解，与现有 Windows 被控端互通（含 TURN 中继）。
@@ -116,3 +118,50 @@
 - 输入注入走无障碍服务（或受系统限制的能力），需在权限引导、能力通告与会话门控上扩展 `DisplayMessage::Capabilities` 一类能力位。
 - 复用现有 H.264/Opus、`input`/`mouse`/`files` 通道与信令协议，被控端需要 Android 侧的捕获/编码/注入实现（`rd-core` 现有模块为桌面专用）。
 - iOS 无通用屏幕采集与系统级输入注入 API，阶段 6 只覆盖 Android；若要做，需先做可行性 spike 与合规评估（无障碍服务声明、商店权限文案）。
+
+## 8. 执行进度台账（截至 2026-12-30，分支 `phase5-mobile`）
+
+口径：**已闭环**＝代码/文档已入库且有对应验证证据；**部分闭环**＝核心路径已通但里程碑验收项未齐；**未闭环**＝未开始或受环境阻塞。所有结论以 `docs/superpowers/spikes/` 的结果文档与提交为准，不在本文档重复推理过程。
+
+### 8.1 里程碑状态速览
+
+| 里程碑 | 状态 | 说明 |
+| --- | --- | --- |
+| M5.0 技术验证 | 部分闭环 | Spike A、C 通过；Spike B 需 macOS + Xcode，D2 结论待定 |
+| M5.1 可编译、可运行骨架 | 部分闭环 | Android 侧 cfg 门控、capability、单窗口与设备身份可用；iOS 工程/签名/模拟器未开始 |
+| M5.2 观看会话打通 | 部分闭环 | Android → Windows 真机出画面/声音并可控；仅 `adb reverse` 回环，公网 WSS 与 TURN 中继未验 |
+| M5.3 触摸与移动端 UI | 部分闭环 | D6 手势与虚拟键盘层、纯逻辑用例、真机点击/按键验证完成；双指与组合键手感待人工补验 |
+| M5.4 能力对齐 | 未闭环 | 账号/设备列表、剪贴板、文件管理、能力矩阵未开始 |
+| M5.5 打包、实机验收与文档 | 未闭环 | AAB/IPA、实机矩阵、README 与 `docs/USAGE.md` 移动端章节未开始 |
+
+### 8.2 已闭环项
+
+| 事项 | 对应 | 证据 |
+| --- | --- | --- |
+| 阶段 5 计划与第 6 节「已确认决策」（`com.remotedesktop.dev`、签名方案、Android minSdk 24 / iOS 16.0、libwebrtc 备选、分发目标、移动被控端另立阶段 6） | 全阶段 | `4777762`、`33c9b65`；README 中英文档索引已加入本计划 |
+| Spike C：Tauri Android 工程生成、4 个 Rust Android target、静态库交叉编译 | M5.0 | `1a20254`；[Android 工程与交叉编译结果](../spikes/2026-12-29-m5-android-scaffold-results.md) |
+| D3 桌面/移动端 cfg 门控：`rd-core`/`rd-host`/托盘/自启/多窗口隔离，移动端 viewer-only、误投 Offer 拒绝 | M5.1 | `1a20254`；Android 与桌面 target 的 `cargo check` 均通过 |
+| 移动端 capability、签名材料 `.gitignore`、`tauri.android.conf.json` 单窗口入口 | M5.1 / D5 | `1a20254`、`27c9147` |
+| Spike A：Android WebView（120.0.6099.193）的 `RTCPeerConnection`、3 个 DataChannel、H.264/Opus 解码、trickle ICE 与 Windows 被控端真实互通 | M5.0 / M5.2 | `27c9147`；[Android WebView 互通结果](../spikes/2026-12-30-m5-android-webrtc-e2e.md)，首帧 `c2.mtk.avc.decoder`、HUD 帧计数持续增长 |
+| D4 临时设备身份：应用私有目录 `device-secret`（0600）+ `allowBackup=false` + 数据提取排除；真机注册出设备 ID `330926899` | M5.1 / D4（临时） | `27c9147`；`devices.db` 与「信令 online」界面 |
+| D5 首个可用单窗口观看页：`mobile.html` / `mobile.ts` / `mobile.css`，复用 `display-view.ts` 归一化坐标 | M5.1 / M5.2 | `27c9147`；`pnpm build` 产出 `dist/mobile.html` |
+| Android → Windows 端到端可控：触摸点击经 `input`/`mouse` 通道切换 Windows 客户端页面 | M5.2 / D6 | CDP 校验 `settings-view.hidden` 与 `nav-settings[aria-pressed]` 变化，见 Spike A 结果文档 |
+| M5.3 手势与虚拟键盘层：`mobile-input-core.ts` 双指平移/捏合 → `mouse_wheel`、rAF 合并、修饰键与特殊键面板、后台释放按下状态、通道状态 HUD | M5.3 / D6 / D7（部分） | `3c81274`；`app/tests/mobile-input-core.test.mjs` 共 39 个前端用例全通过，真机 CDP 捕获 `Digit*` 与 `KeyZ` 注入 |
+| 国内网络与工具链可复现性：rustup/Gradle 镜像、阿里云 Maven、NDK 工具链变量、`rustup` 符号链接与 `LNK1104` 排障记录 | M5.0 / 全局 | `27c9147`；Spike C 结果文档「环境坑与规避」 |
+| 桌面零回归验证 | 全阶段 | `cargo test --locked --offline`（含 doctest）、`cargo check --target aarch64-linux-android`、`tsc --noEmit`、`pnpm build` 通过；桌面 `cargo check` 用独立 `CARGO_TARGET_DIR` 通过（`LNK1104` 由 IDE proc-macro 进程锁文件引起，非代码问题） |
+
+### 8.3 未闭环项
+
+| 事项 | 对应 | 缺口与前置条件 |
+| --- | --- | --- |
+| D4 正式凭据：Android Keystore 加密、iOS Keychain（`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`） | M5.1 / D4 / 风险「设备密钥落地不当」 | 当前是应用私有文件 + 沙盒 + 禁止备份的临时方案；公测/上架前必须升级，且 secret 不得写回 `identity.json` |
+| 双指滚动/捏合、组合键在真机上的手感与位置准确性；旋转屏/不同宽高比实机复核 | M5.3 验收 / 风险「厂商 WebView 差异」 | `adb shell input` 只能注入单指 `motionevent`，需人工手势；目前只有纯逻辑用例与协议层验证 |
+| 跨网段 WSS + TURN/TCP-TLS，P2P 与 TURN 中继各一次，断线/验证码错误/被控端拒绝提示 | M5.2 验收 / D7 | 本轮仅用 `adb reverse` 回环；需公网信令与受限网络场景 |
+| Spike B 与 D2 结论（含 libwebrtc 备选路径工作量） | M5.0 / 风险「iOS WKWebView WebRTC」 | 受 macOS + Xcode 环境阻塞，iOS 下限 16.0 的决策尚待实测确认 |
+| iOS 侧 M5.1：`tauri ios init`、deployment target 16.0、开发/ad-hoc 签名与 UDID 内测、CSP/窗口尺寸适配、模拟器启动验收 | M5.1 / D8 / 第 6 节 | 同上，需 Apple 构建机与 `APPLE_DEVELOPMENT_TEAM` |
+| Android 正式签名：`keystore.properties` 上传密钥（不入库）、AAB 与 Play App Signing 预留 | M5.1 / M5.5 / 第 6 节 | 目前仅用临时开发密钥签 APK 侧载 |
+| D7 完整生命周期：前台重建信令、后台暂停声音与渲染、断线重连后账号重登提示 | D7 / 风险「后台被回收」 | 当前只实现后台释放按下状态与状态提示 |
+| 移动端首次启动引导填写 WSS 地址 | 风险「`ws://` 默认地址」 | 缓解措施尚未落地，公网环境会触发服务端拒绝账号/凭据 |
+| M5.4 全部能力：账号登录/设备列表、剪贴板文本（8 KiB）、文件管理器（受 `Capabilities` 门控）、显示器/画质菜单布局、被控端侧能力不支持的明确提示、跨桌面/移动互通矩阵 | M5.4 | 未开始 |
+| M5.5 全部交付：APK/AAB 与 IPA、图标/权限/隐私清单/后台行为说明、不同 Android 版本/厂商 WebView、Wi-Fi/蜂窝/UDP 受限网络、前后台切换、弱网降档实机矩阵、README 与 `docs/USAGE.md` 移动端章节 | M5.5 | 未开始；`cargo clippy`（若启用）与两平台 release 构建验收未跑 |
+| 阶段 6：Android 协助模式（`MediaProjection` + 前台服务 + 无障碍输入注入） | 第 7 节 | 已确认另立计划，本阶段不做；需可行性 spike 与合规评估 |

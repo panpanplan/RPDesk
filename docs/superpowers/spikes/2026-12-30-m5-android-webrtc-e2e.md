@@ -56,7 +56,11 @@ UA: ... Android 14; TB350FU ... Chrome/120.0.6099.193 ...
 - 真机复核：HUD 显示 `input:open mouse:open · ice:connected`；单点触摸使 Windows 客户端从「客户端设置」切回「远程桌面」（CDP 校验 `settings-view.hidden = true`、`nav-settings[aria-pressed] = false`），CDP 按键监听捕获到 `Digit*` 与 `KeyZ` 的注入事件。光标坐标与 `videoContentRect` 的 `contain` 黑边换算一致，无位置偏移。
 - 双指滚轮/捏合的大屏效果仍需人工手势复核：`adb shell input` 只能注入单指 `motionevent`，无法自动化多点触控；其映射逻辑已由纯逻辑用例覆盖。
 
-## 风险与后续
+## 闭环状态
+
+已闭环项（本文件对应的 Spike A、D4 临时身份、D5 单窗口观看页、M5.3 手势/键盘层与真机证据）统一登记在 [阶段 5 计划第 8 节「执行进度台账」](../plans/2026-12-29-phase5-mobile.md)；下列为仍未闭环项，与台账 8.3 同步。
+
+## 未闭环项
 
 - 设备密钥当前是应用私有文件而非 Keystore 加密，依赖 Android 沙盒与禁止备份；D4 要求升级到 Android Keystore 后再进入公测/上架。
 - 双指滚动/捏合、组合键在不同厂商 WebView 与旋转屏下的手感仍需实机清单补验；M5.3 的验收项「滚动、组合键位置准确」目前只做到协议层与坐标层验证。
