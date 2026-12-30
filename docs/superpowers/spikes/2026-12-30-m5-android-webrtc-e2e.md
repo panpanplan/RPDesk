@@ -47,9 +47,18 @@ UA: ... Android 14; TB350FU ... Chrome/120.0.6099.193 ...
 - `app/src-tauri/src/signaling.rs`：Android 临时设备密钥方案（应用私有目录 0600 + 关闭备份），使注册真正可用；**Android Keystore 加密仍是 D4 的待办**，见风险。
 - `app/src-tauri/gen/android/`：Gradle 分发改华为云镜像，工程/buildSrc 仓库加阿里云镜像优先，`allowBackup=false` 与 `data_extraction_rules.xml`，均为国内网络可复现性所需。
 
+## M5.3 触摸层补充验证
+
+在 Spike A 基础上补做了 D6 手势与虚拟键盘，并重新构建、签名、安装 APK 复核：
+
+- 新增 `app/src/mobile-input-core.ts` 纯逻辑：双指平移/捏合 → `mouse_wheel`、`mouse_move` 与滚轮事件按 rAF 合并、字符 → 被控端 keymap 支持的 `KeyboardEvent.code`；`app/tests/mobile-input-core.test.mjs` 覆盖方向、累积阈值、键码集合和旋转/宽高比下的归一化坐标（39 个前端用例全通过）。
+- 移动端增加常驻可收起工具栏、Ctrl/Shift/Alt/Win 常驻修饰键、Esc/Tab/Enter/方向键等特殊键面板，后台切换时释放所有按下状态。
+- 真机复核：HUD 显示 `input:open mouse:open · ice:connected`；单点触摸使 Windows 客户端从「客户端设置」切回「远程桌面」（CDP 校验 `settings-view.hidden = true`、`nav-settings[aria-pressed] = false`），CDP 按键监听捕获到 `Digit*` 与 `KeyZ` 的注入事件。光标坐标与 `videoContentRect` 的 `contain` 黑边换算一致，无位置偏移。
+- 双指滚轮/捏合的大屏效果仍需人工手势复核：`adb shell input` 只能注入单指 `motionevent`，无法自动化多点触控；其映射逻辑已由纯逻辑用例覆盖。
+
 ## 风险与后续
 
 - 设备密钥当前是应用私有文件而非 Keystore 加密，依赖 Android 沙盒与禁止备份；D4 要求升级到 Android Keystore 后再进入公测/上架。
-- 触摸层目前只实现单点、长按右键、拖动移动、工具栏右键/键盘字符；捏合缩放、滚轮、组合键与虚拟键盘完整映射留给 M5.3。
+- 双指滚动/捏合、组合键在不同厂商 WebView 与旋转屏下的手感仍需实机清单补验；M5.3 的验收项「滚动、组合键位置准确」目前只做到协议层与坐标层验证。
 - 本轮联调用 `adb reverse` 走回环，未验证蜂窝/Wi-Fi 跨网段的 WSS + TURN/TCP-TLS；M5.2 验收仍需补公网/中继场景。
 - iOS（Spike B）仍需 macOS + Xcode，D2 结论待定。

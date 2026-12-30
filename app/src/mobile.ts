@@ -1,6 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { normalizePoint, videoContentRect } from "./display-view";
+import {
+  MODIFIER_KEYS, TOOLBAR_KEYS, accumulateWheel, keyStrokesForText,
+  shouldEmitWheel, twoPointerWheel,
+  type GesturePoint, type WheelDelta,
+} from "./mobile-input-core";
 import "./mobile.css";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -18,7 +23,10 @@ const qualityButton = $<HTMLButtonElement>("quality-toggle");
 const muteButton = $<HTMLButtonElement>("mute");
 const rightClickButton = $<HTMLButtonElement>("right-click");
 const keyboardButton = $<HTMLButtonElement>("keyboard");
+const keyboardPanel = $<HTMLElement>("keyboard-panel");
 const keyInput = $<HTMLInputElement>("key-input");
+const toolsToggle = $<HTMLButtonElement>("tools-toggle");
+const toolButtons = $<HTMLElement>("tool-buttons");
 const stats = $<HTMLElement>("session-stats");
 
 const QUALITIES = ["smooth", "balanced", "high"] as const;
@@ -37,6 +45,7 @@ let qualityIndex = 1;
 let audioMuted = false;
 let inputCaptured = false;
 let pressedButtons = new Set<number>();
+let pressedKeys = new Set<string>();
 let statsTimer: ReturnType<typeof setInterval> | undefined;
 
 function feedback(text: string) { status.textContent = text; }
@@ -115,7 +124,10 @@ async function startViewer(session: string) {
       const report = await pc.getStats();
       let inbound: any = null;
       report.forEach((s) => { if (s.type === "inbound-rtp" && s.kind === "video") inbound = s; });
-      if (inbound) stats.textContent = `${video.videoWidth}×${video.videoHeight} · ${inbound.framesDecoded ?? 0} 帧`;
+      if (inbound) {
+        stats.textContent = `${video.videoWidth}×${video.videoHeight} · ${inbound.framesDecoded ?? 0} 帧`
+          + ` · input:${inputDc?.readyState ?? "-"} mouse:${mouseDc?.readyState ?? "-"} · ice:${pc.iceConnectionState}`;
+      }
     } catch { /* 页面销毁中 */ }
   }, 2000);
 }
@@ -137,9 +149,18 @@ function sendInput(message: unknown) {
   if (inputDc?.readyState === "open") inputDc.send(JSON.stringify(message));
 }
 function sendQuality() { sendInput({ type: "quality", quality: QUALITIES[qualityIndex] }); }
-function releaseInput() {
+function releasePressedState() {
   for (const button of pressedButtons) sendInput({ type: "mouse_button", button: button === 2 ? "right" : "left", pressed: false });
   pressedButtons.clear();
+  for (const code of pressedKeys) sendInput({ type: "key", code, pressed: false });
+  pressedKeys.clear();
+  pointers.clear();
+  pendingMove = null;
+  pendingWheel = { dx: 0, dy: 0 };
+  document.querySelectorAll<HTMLButtonElement>("[data-mod]").forEach(b => b.setAttribute("aria-pressed", "false"));
+}
+function releaseInput() {
+  releasePressedState();
   inputCaptured = false;
 }
 
@@ -169,16 +190,53 @@ function sendButton(button: "left" | "right", pressed: boolean) {
   sendInput({ type: "mouse_button", button, pressed });
 }
 
+// 单帧内合并 mouse_move 与双指滚动，避免高频 pointermove 淹没无序 mouse 通道。
+const pointers = new Map<number, GesturePoint>();
+let pendingMove: GesturePoint | null = null;
+let pendingWheel: WheelDelta = { dx: 0, dy: 0 };
+let frame = 0;
+let lastTwo: [GesturePoint, GesturePoint] | null = null;
 let pointerDownAt = 0;
 let longPressTimer: ReturnType<typeof setTimeout> | undefined;
 let longPressed = false;
+let suppressTap = false;
+
+function flushFrame() {
+  frame = 0;
+  if (pendingMove) { sendMove(pendingMove.x, pendingMove.y); pendingMove = null; }
+  if (shouldEmitWheel(pendingWheel)) {
+    sendInput({ type: "mouse_wheel", ...pendingWheel });
+    pendingWheel = { dx: 0, dy: 0 };
+  }
+}
+function requestFrame() { if (!frame) frame = requestAnimationFrame(flushFrame); }
+function twoPointers(): [GesturePoint, GesturePoint] | null {
+  if (pointers.size !== 2) return null;
+  const [a, b] = [...pointers.values()];
+  return [a, b];
+}
+function gestureChanged() {
+  const now = twoPointers();
+  if (now && lastTwo) pendingWheel = accumulateWheel(pendingWheel, twoPointerWheel(lastTwo, now));
+  lastTwo = now;
+  requestFrame();
+}
+
 video.addEventListener("pointerdown", (e) => {
   if (!inputCaptured) return;
   e.preventDefault();
   video.setPointerCapture(e.pointerId);
-  pointerDownAt = Date.now();
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  clearTimeout(longPressTimer);
+  pointerDownAt = 0;
+  if (pointers.size >= 2) {
+    suppressTap = true;
+    lastTwo = twoPointers();
+    return;
+  }
   longPressed = false;
   sendMove(e.clientX, e.clientY);
+  pointerDownAt = Date.now();
   longPressTimer = setTimeout(() => {
     longPressed = true;
     sendButton("right", true);
@@ -186,17 +244,28 @@ video.addEventListener("pointerdown", (e) => {
   }, 600);
 });
 video.addEventListener("pointermove", (e) => {
-  if (!inputCaptured || !pointerDownAt) return;
+  if (!pointers.has(e.pointerId)) return;
   e.preventDefault();
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size >= 2) { gestureChanged(); return; }
   clearTimeout(longPressTimer);
-  sendMove(e.clientX, e.clientY);
+  pendingMove = { x: e.clientX, y: e.clientY };
+  requestFrame();
 });
 function endPointer(e: PointerEvent) {
-  if (!pointerDownAt) return;
+  if (!pointers.delete(e.pointerId)) return;
   clearTimeout(longPressTimer);
-  const quick = Date.now() - pointerDownAt < 600;
+  lastTwo = pointers.size >= 2 ? twoPointers() : null;
+  if (pointers.size > 0) { pointerDownAt = 0; return; }
+  if (shouldEmitWheel(pendingWheel)) sendInput({ type: "mouse_wheel", ...pendingWheel });
+  pendingWheel = { dx: 0, dy: 0 };
+  const quick = pointerDownAt > 0 && Date.now() - pointerDownAt < 600;
+  const single = !suppressTap;
   pointerDownAt = 0;
-  if (!longPressed && quick) {
+  longPressed = false;
+  suppressTap = false;
+  if (single && quick) {
+    pendingMove = null;
     sendMove(e.clientX, e.clientY);
     sendButton("left", true);
     sendButton("left", false);
@@ -221,27 +290,39 @@ muteButton.addEventListener("click", () => {
 });
 rightClickButton.addEventListener("click", () => { sendButton("right", true); sendButton("right", false); });
 keyboardButton.addEventListener("click", () => {
-  keyInput.hidden = !keyInput.hidden;
-  if (!keyInput.hidden) keyInput.focus();
+  keyboardPanel.hidden = !keyboardPanel.hidden;
+  keyboardButton.setAttribute("aria-pressed", String(!keyboardPanel.hidden));
+  if (!keyboardPanel.hidden) { toolButtons.hidden = false; keyInput.focus(); }
 });
-const SPECIAL_KEYS: Record<string, string> = {
-  " ": "Space", "\n": "Enter", "\t": "Tab",
-};
-function keyCode(key: string): string | null {
-  if (SPECIAL_KEYS[key]) return SPECIAL_KEYS[key];
-  if (/^[a-zA-Z]$/.test(key)) return `Key${key.toUpperCase()}`;
-  if (/^[0-9]$/.test(key)) return `Digit${key}`;
-  return null;
-}
+toolsToggle.addEventListener("click", () => {
+  toolButtons.hidden = !toolButtons.hidden;
+  toolsToggle.setAttribute("aria-pressed", String(!toolButtons.hidden));
+  toolsToggle.textContent = toolButtons.hidden ? "工具栏" : "收起";
+});
+
+// 常驻修饰键：按住状态一直保持，随后输入的字符/特殊键自然成为组合键。
+document.querySelectorAll<HTMLButtonElement>("[data-mod]").forEach(button => {
+  button.addEventListener("click", () => {
+    const code = MODIFIER_KEYS[button.dataset.mod ?? ""];
+    if (!code) return;
+    const held = pressedKeys.has(code);
+    if (held) pressedKeys.delete(code); else pressedKeys.add(code);
+    sendInput({ type: "key", code, pressed: !held });
+    button.setAttribute("aria-pressed", String(!held));
+  });
+});
+document.querySelectorAll<HTMLButtonElement>("[data-key]").forEach(button => {
+  button.addEventListener("click", () => {
+    const code = TOOLBAR_KEYS[button.dataset.key ?? ""];
+    if (!code) return;
+    sendInput({ type: "key", code, pressed: true });
+    sendInput({ type: "key", code, pressed: false });
+  });
+});
 keyInput.addEventListener("beforeinput", (e) => {
   const event = e as InputEvent;
   if (!inputCaptured || event.inputType !== "insertText" || !event.data) return;
-  for (const char of event.data) {
-    const code = keyCode(char);
-    if (!code) continue;
-    sendInput({ type: "key", code, pressed: true });
-    sendInput({ type: "key", code, pressed: false });
-  }
+  for (const stroke of keyStrokesForText(event.data)) sendInput(stroke);
 });
 $("disconnect").addEventListener("click", () => {
   if (currentSession) void invoke("disconnect", { session: currentSession });
@@ -293,6 +374,12 @@ listen<{ code: string; message: string }>("sig://error", (e) => {
 });
 listen<{ session: string }>("sig://closed", (e) => {
   if (currentSession === e.payload.session) { teardown(); feedback("远程会话已关闭"); }
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) return;
+  clearTimeout(longPressTimer);
+  releasePressedState();
+  feedback("已切到后台，按下状态已释放");
 });
 window.addEventListener("pagehide", () => { releaseInput(); try { pc?.close(); } catch { /* 销毁中 */ } });
 

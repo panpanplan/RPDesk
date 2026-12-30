@@ -24,14 +24,40 @@
     <section id="session" class="m-session" hidden>
       <video id="screen" autoplay playsinline muted></video>
       <audio id="remote-audio" autoplay></audio>
-      <div class="m-toolbar">
-        <button id="quality-toggle" class="m-button" type="button">画质：均衡</button>
-        <button id="mute" class="m-button" type="button">静音</button>
-        <button id="right-click" class="m-button" type="button">右键</button>
-        <button id="keyboard" class="m-button" type="button">键盘</button>
-        <button id="disconnect" class="m-button m-danger" type="button">断开</button>
+      <div id="keyboard-panel" class="m-keyboard" hidden>
+        <div class="m-key-row">
+          <button class="m-button" type="button" data-mod="ctrl" aria-pressed="false">Ctrl</button>
+          <button class="m-button" type="button" data-mod="shift" aria-pressed="false">Shift</button>
+          <button class="m-button" type="button" data-mod="alt" aria-pressed="false">Alt</button>
+          <button class="m-button" type="button" data-mod="win" aria-pressed="false">Win</button>
+        </div>
+        <div class="m-key-row">
+          <button class="m-button" type="button" data-key="esc">Esc</button>
+          <button class="m-button" type="button" data-key="tab">Tab</button>
+          <button class="m-button" type="button" data-key="enter">Enter</button>
+          <button class="m-button" type="button" data-key="backspace">⌫</button>
+          <button class="m-button" type="button" data-key="delete">Del</button>
+          <button class="m-button" type="button" data-key="up">↑</button>
+          <button class="m-button" type="button" data-key="down">↓</button>
+          <button class="m-button" type="button" data-key="left">←</button>
+          <button class="m-button" type="button" data-key="right">→</button>
+          <button class="m-button" type="button" data-key="home">Home</button>
+          <button class="m-button" type="button" data-key="end">End</button>
+          <button class="m-button" type="button" data-key="pageup">PgUp</button>
+          <button class="m-button" type="button" data-key="pagedown">PgDn</button>
+        </div>
+        <input id="key-input" class="m-key-input" autocomplete="off" autocapitalize="off" placeholder="输入字符发送到远程（可先按住 Ctrl/Shift）" />
       </div>
-      <input id="key-input" class="m-key-input" autocomplete="off" placeholder="输入字符发送到远程" hidden />
+      <div class="m-toolbar">
+        <button id="tools-toggle" class="m-button" type="button" aria-pressed="true">收起</button>
+        <div id="tool-buttons" class="m-tool-buttons">
+          <button id="quality-toggle" class="m-button" type="button">画质：均衡</button>
+          <button id="mute" class="m-button" type="button">静音</button>
+          <button id="right-click" class="m-button" type="button">右键</button>
+          <button id="keyboard" class="m-button" type="button" aria-pressed="false">键盘</button>
+          <button id="disconnect" class="m-button m-danger" type="button">断开</button>
+        </div>
+      </div>
       <p id="session-stats" class="m-hud"></p>
     </section>
 
