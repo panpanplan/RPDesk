@@ -15,6 +15,7 @@ export default defineConfig({
         main: resolve(__dirname, "index.html"),
         session: resolve(__dirname, "session.html"),
         hostBar: resolve(__dirname, "host-bar.html"),
+        mobile: resolve(__dirname, "mobile.html"),
       },
     },
   },

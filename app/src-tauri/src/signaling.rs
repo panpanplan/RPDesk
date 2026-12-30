@@ -60,7 +60,24 @@ fn load_secret(app: &AppHandle) -> Result<Option<String>, String> {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+/// Android 临时方案：设备密钥存于应用私有目录（沙盒隔离）+ 0600 权限，
+/// 并在 AndroidManifest 中关闭备份/数据提取。后续接入 Android Keystore 加密（见阶段 5 计划 D4）。
+#[cfg(target_os = "android")]
+fn secret_path(app: &AppHandle) -> std::path::PathBuf {
+    identity_dir(app).join("device-secret")
+}
+
+#[cfg(target_os = "android")]
+fn load_secret(app: &AppHandle) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(secret_path(app)) {
+        Ok(secret) if uuid::Uuid::parse_str(secret.trim()).is_ok() => Ok(Some(secret.trim().to_owned())),
+        Ok(_) => Err("设备密钥格式无效".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("无法读取设备密钥".into()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux", target_os = "android")))]
 fn load_secret(_: &AppHandle) -> Result<Option<String>, String> {
     Err("当前平台不支持系统凭据库".into())
 }
@@ -75,7 +92,25 @@ fn save_secret(app: &AppHandle, secret: &str) -> Result<(), String> {
         .map_err(|_| "无法保存系统凭据".into())
 }
 
-#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+#[cfg(target_os = "android")]
+fn save_secret(app: &AppHandle, secret: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if uuid::Uuid::parse_str(secret).is_err() {
+        return Err("设备密钥格式无效".into());
+    }
+    let path = secret_path(app);
+    std::fs::create_dir_all(path.parent().ok_or("无效的数据目录")?)
+        .map_err(|_| "无法创建数据目录".to_string())?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true).create(true).truncate(true).mode(0o600)
+        .open(path)
+        .map_err(|_| "无法保存设备密钥".to_string())?;
+    file.write_all(secret.as_bytes()).map_err(|_| "无法保存设备密钥".to_string())?;
+    file.sync_all().map_err(|_| "无法保存设备密钥".to_string())
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux", target_os = "android")))]
 fn save_secret(_: &AppHandle, _: &str) -> Result<(), String> {
     Err("当前平台不支持系统凭据库".into())
 }

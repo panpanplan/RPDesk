@@ -1,0 +1,7 @@
+{
+  "app": {
+    "windows": [
+      { "label": "main", "create": true, "url": "mobile.html", "title": "RPDesk" }
+    ]
+  }
+}

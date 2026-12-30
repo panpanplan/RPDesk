@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <title>RPDesk 移动端</title>
+  </head>
+  <body class="mobile-body">
+    <main id="connect-card" class="m-card">
+      <h1>RPDesk 远程控制</h1>
+      <p id="self-info" class="m-hint">正在连接信令服务…</p>
+      <label for="target">被控端识别码</label>
+      <input id="target" class="m-input" inputmode="numeric" autocomplete="off" placeholder="9 位数字" />
+      <label for="code">验证码 / 固定密码</label>
+      <input id="code" class="m-input" autocomplete="off" placeholder="8 位验证码或固定密码" />
+      <button id="connect" class="m-primary" type="button">连接</button>
+      <p id="status" class="m-status" role="status" aria-live="polite"></p>
+      <details class="m-capability">
+        <summary>WebView 能力自检</summary>
+        <pre id="probe"></pre>
+      </details>
+    </main>
+
+    <section id="session" class="m-session" hidden>
+      <video id="screen" autoplay playsinline muted></video>
+      <audio id="remote-audio" autoplay></audio>
+      <div class="m-toolbar">
+        <button id="quality-toggle" class="m-button" type="button">画质：均衡</button>
+        <button id="mute" class="m-button" type="button">静音</button>
+        <button id="right-click" class="m-button" type="button">右键</button>
+        <button id="keyboard" class="m-button" type="button">键盘</button>
+        <button id="disconnect" class="m-button m-danger" type="button">断开</button>
+      </div>
+      <input id="key-input" class="m-key-input" autocomplete="off" placeholder="输入字符发送到远程" hidden />
+      <p id="session-stats" class="m-hud"></p>
+    </section>
+
+    <script type="module" src="/src/mobile.ts"></script>
+  </body>
+</html>
